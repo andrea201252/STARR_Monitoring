@@ -14,6 +14,17 @@ Main changes compared to the previous version:
   - The monitoring points use by default the centres of the matched donor pixels. A 500 m grid
     over disconnected 30 m cells is usually not useful.
 
+STARR v1.0 (GS4GG PAA M400-20, 23/12/2026) requirements implemented here:
+  - The RA is locked only when Step 02 matching is valid (SMD, exact categorical
+    matches, Table 11 tolerances, pre-activity vegetation equivalence) AND the
+    Step 03 pre-trend test passed (§7.3.4.7-7.3.4.10, A1.3). There is no override.
+  - The donor pool, matched units and baseline specification are locked for the
+    10-year Baseline Validity Period (§7.3.3(a)/(e), A1.6.1). The manifest records
+    the period, the specification SHA-256 and the matching weights.
+  - Every file of the fixed Reference Area (shapefile components included) is
+    archived with its SHA-256 (§15.7.3); Step 05 re-checks the hashes at each
+    verification.
+
 Default output:
   reference_area_FINAL.gpkg/shp/geojson
   matched_donor_pixels.gpkg
@@ -29,6 +40,8 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import json
+import os
+import sys
 import hashlib
 from pathlib import Path
 from datetime import datetime, timezone
@@ -90,6 +103,13 @@ EXPORT_NATIVE_MATCHED_CELLS_GPKG = True
 EXPORT_NATIVE_MATCHED_CELLS_SHP = True
 
 CRS_GEO = "EPSG:4326"
+
+# Baseline Validity Period (STARR §7.3.3(a), Definitions): 10 years from the
+# year the Reference Area is fixed (design certification). None → the start
+# year (t0) of the run metadata.
+BASELINE_VALIDITY_START_YEAR = None
+BASELINE_VALIDITY_YEARS = 10
+SHAPEFILE_SIDECARS = (".shp", ".shx", ".dbf", ".prj", ".cpg")
 
 # Output subfolder of this step — EDITABLE FROM THE NOTEBOOK (s04.STEP_DIRNAME).
 # The OUTPUTS_DIRNAME/<RUN_ID> level is inherited from the Step 01/02/03 path.
@@ -537,7 +557,7 @@ def build_native_matched_cells(points_gdf):
 # EXPORT + LOCK
 # ================================================================
 
-def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_report, out_dir, crs_m, bounds_method, area_ha, n_in, pct_in, meta):
+def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_report, out_dir, crs_m, bounds_method, area_ha, n_in, pct_in, meta, matching_summary=None):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     bounds_geo = bounds_gdf.to_crs(CRS_GEO)
@@ -613,18 +633,54 @@ def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_rep
     with open(paths["gee_js"], "w", encoding="utf-8") as f:
         f.write(gee_js)
 
+    # §15.7.3: archive every file of the fixed Reference Area with its SHA-256,
+    # shapefile components included (the coordinates live in .shp, the ids in .dbf).
     sha = {}
     for p in paths.values():
-        if isinstance(p, Path) and p.exists() and p.is_file():
-            sha[p.name] = sha256_file(p)
+        if not isinstance(p, Path):
+            continue
+        cands = [p.with_suffix(ext) for ext in SHAPEFILE_SIDECARS] if p.suffix == ".shp" else [p]
+        for c in cands:
+            if c.exists() and c.is_file() and c.name not in sha:
+                sha[c.name] = sha256_file(c)
+
+    # Matching weights of the locked reference units (A1.5.1).
+    weights_path = out_dir / "reference_units_matching_weights.csv"
+    w_cols = [c for c in ["ref_pixel_id", "donor_idx", "ref_lon", "ref_lat", "match_weight_total"]
+              if c in df_u.columns]
+    if w_cols:
+        df_u[w_cols].to_csv(weights_path, index=False)
+        sha[weights_path.name] = sha256_file(weights_path)
+
+    start = BASELINE_VALIDITY_START_YEAR or meta.get("t0_year")
+    validity = {
+        "baseline_validity_years": int(BASELINE_VALIDITY_YEARS),
+        "start_year": int(start) if start else None,
+        "end_year": int(start) + int(BASELINE_VALIDITY_YEARS) if start else None,
+        "rule": ("Reference Area boundary, donor pool and matched units fixed for the Baseline "
+                 "Validity Period; observations updated at each verification; masking/replacement "
+                 "only for a documented trigger with audit trail and VVB review; formal re-matching "
+                 "at the 10-year renewal (STARR §7.3.3, A1.6, §18.2.4)."),
+    }
 
     manifest = {
         "run_id": run_id,
         "project": proj_name,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "methodology": "GS STARR Track 1 SEMDB",
-        "pipeline_version": "v07_native_pixel_support_with_vector_exports",
-        "donor_pool_rule": "Non-Forest at Year 0 and >5 km from Activity Boundary",
+        "methodology": "GS4GG PAA M400-20 STARR v1.0 — Track 1 SEMDB",
+        "pipeline_version": "v08_starr_v1.0_psm_locked",
+        "donor_pool_rule": ("Same L3 ecoregion within the host Party, non-forest at the start date; "
+                            "Activity Area and Leakage Monitoring Zone excluded; protected areas, "
+                            "mining, third-party carbon activities and non-carbon planting masked "
+                            "(STARR §7.3.4.4, §7.3.4.8, A1.2.2)."),
+        "baseline_validity_period": validity,
+        "matching_specification_sha256": (matching_summary or {}).get("specification_sha256"),
+        "matching_specification_file": (matching_summary or {}).get("specification_file"),
+        "matching_valid": (matching_summary or {}).get("matching_valid"),
+        "matching_summary": {k: (matching_summary or {}).get(k) for k in (
+            "matching_method", "caliper_logit_ps", "caliper_rule", "ratio_k", "replacement",
+            "exact_strata", "SMD_max", "SMD_all_passed", "pre_activity_vegetation_equivalent",
+            "activity_units_retained_pct", "unique_donor_n")},
         "reference_area_definition": {
             "description": "Locked RA built from the native raster pixel/block support of the matched donors, not from a smoothed global envelope.",
             "support_mode": RA_SUPPORT_MODE,
@@ -637,7 +693,7 @@ def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_rep
             "total_ha": round(float(area_ha), 6),
             "n_matched_pts": int(n_in),
             "pct_pts_inside": round(float(pct_in), 2),
-            "validity_years": 10,
+            "validity_years": int(BASELINE_VALIDITY_YEARS),
             "lock_status": "LOCKED",
             "crs_metric": crs_m,
             "native_bounds_used": bool(_has_native_ref_bounds(points_gdf)),
@@ -672,8 +728,18 @@ def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_rep
 # MAIN STEP
 # ================================================================
 
+def load_matching_summary(base_dirs):
+    for b in base_dirs:
+        for cand in [Path(b) / "matching_summary.json",
+                     Path(b).parent / "02_matching" / "matching_summary.json"]:
+            if cand.exists():
+                with open(cand, encoding="utf-8") as fh:
+                    return json.load(fh)
+    return None
+
+
 def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, meta=None,
-                            twin_report=None, verbose=True):
+                            twin_report=None, verbose=True, matching_summary=None):
     """Returns: bounds_gdf, mon_gdf, fig_diag, out_dir, manifest
 
     If the twin test is NOT compliant (twin_test_compliant=False in the Step 03 report)
@@ -702,19 +768,35 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
         rp = base_dirs[0] / "twin_test_report.json"
         twin_report = json.load(open(rp, encoding="utf-8")) if rp.exists() else {}
 
-    # B4 fix: block if the twin test is not compliant. Only compliant pixels
-    # must be used, so no override is provided.
-    twin_compliant = twin_report.get("twin_test_compliant", None)
-    if twin_compliant is False:
+    # STARR v1.0: lock only a valid match (Step 02) that passed the pre-trend test
+    # (Step 03). No override (§7.3.4.7: "Matches failing this test are invalid";
+    # A1.3.5: failure requires revising the pre-registered design or declaring
+    # Track 1 unsuitable).
+    if matching_summary is None:
+        matching_summary = load_matching_summary(base_dirs)
+    if not matching_summary:
+        raise RuntimeError("STEP 04 blocked: Step 02 matching_summary.json not found; the "
+                           "validity of the match cannot be confirmed.")
+    if matching_summary.get("matching_valid") is not True:
         raise RuntimeError(
-            "STEP 04 blocked: the parallel-trend test is NOT compliant "
-            f"(selection_mode='{twin_report.get('selection_mode')}', "
-            f"aggregate_twin_passed={twin_report.get('aggregate_twin_passed')}).\n"
-            "The selected pixels are 'best available' and did not pass the aggregate "
-            "test; building the Reference Area on them is not defensible in "
-            "validation.\nActions: review Step 02/03 (relax PAIR_SLOPE_DIFF_MAX, "
-            "widen the pre-intervention window, re-check the donor pool)."
-        )
+            "STEP 04 blocked: the Step 02 match is INVALID under the pre-registered "
+            f"specification (SMD_all_passed={matching_summary.get('SMD_all_passed')}, "
+            f"SMD_max={matching_summary.get('SMD_max')}, "
+            f"categorical_exact={matching_summary.get('categorical_exact_all_passed')}, "
+            f"table11_tolerances={matching_summary.get('table11_tolerances_all_passed')}, "
+            f"pre_activity_vegetation_equivalent={matching_summary.get('pre_activity_vegetation_equivalent')}).\n"
+            "STARR §7.3.4.7 / A1.3.3: matches failing the balance tests are invalid. Revise the "
+            "pre-registered design before examining outcomes, or declare Track 1 unsuitable.")
+    if matching_summary.get("compliance_issues"):
+        print(f"    WARNING — diagnostic run, non-compliant items: {matching_summary['compliance_issues']}")
+    twin_compliant = twin_report.get("twin_test_compliant", None)
+    if twin_compliant is not True:
+        raise RuntimeError(
+            "STEP 04 blocked: the pre-registered parallel pre-trend test did NOT pass "
+            f"(twin_test_compliant={twin_compliant}).\n"
+            "STARR §7.3.4.10 / A1.3.5: failure requires revising the pre-registered matching "
+            "design or declaring Track 1 unsuitable; selecting a more favourable subset of "
+            "pairs is not permitted.")
 
     if passed_df is None:
         passed_df = load_df(find_file(base_dirs, "twin_tested_pixels"))
@@ -733,6 +815,11 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
     print(f"    Pixels accepted by the parallel test: {len(passed_df):,}")
 
     print("\n[1] Reference points")
+    if "match_weight" in passed_df.columns:
+        _lon = "ref_lon" if "ref_lon" in passed_df.columns else "lon"
+        _lat = "ref_lat" if "ref_lat" in passed_df.columns else "lat"
+        passed_df = passed_df.copy()
+        passed_df["match_weight_total"] = passed_df.groupby([_lon, _lat])["match_weight"].transform("sum")
     points_gdf, df_u, crs_m, lon_col, lat_col = make_points_gdf(passed_df)
     print(f"    Coordinates used : {lon_col}, {lat_col}")
     print(f"    Metric CRS       : {crs_m}")
@@ -767,6 +854,7 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
         n_in=n_in,
         pct_in=pct_in,
         meta=meta,
+        matching_summary=matching_summary,
     )
 
     if verbose:

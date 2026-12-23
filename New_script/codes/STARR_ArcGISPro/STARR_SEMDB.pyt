@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 STARR_SEMDB.pyt — ArcGIS Pro Python Toolbox
-GS STARR Track 1 SEMDB — Steps 01–05 (Unadjusted Baseline + CI90 / UNCBSL)
+GS STARR Track 1 SEMDB — Steps 01–05 (Unadjusted Baseline + UNC_BSL)
+Methodology: GS4GG PAA M400-20 STARR v1.0 (23/12/2026).
 
 This is the ArcGIS Pro port of the Colab pipeline. The heavy statistical core
-(Step 02 matching, Step 03 twin test, Step 05 baseline/CI/UNCBSL) is IMPORTED
+(Step 02 propensity-score matching, Step 03 pre-trend test, Step 05
+baseline/UNC_BSL, and the shared pre-registered specification
+steps/starr_preregistration.py) is IMPORTED
 UNCHANGED from the same step modules used in Colab (folder ./steps), so the
 numbers are identical. Only the raster/vector I/O uses GDAL/pyproj (bundled with
 ArcGIS Pro) instead of rasterio/geopandas — no extra installation required.
@@ -149,10 +152,11 @@ class Toolbox(object):
 class STARRBaselineTool(object):
     def __init__(self):
         self.label = "STARR SEMDB Baseline (Steps 01-05)"
-        self.description = ("GS STARR Track 1 SEMDB: covariate extraction, "
-                            "hard-caliper Mahalanobis KNN matching, twin/parallel "
-                            "trends test, reference-area lock, and raster-based "
-                            "unadjusted baseline with CI90 / UNCBSL.")
+        self.description = ("GS STARR v1.0 Track 1 SEMDB: covariate extraction, "
+                            "pre-registered propensity-score matching, pre-trend "
+                            "equivalence test, reference-area lock (10-year Baseline "
+                            "Validity Period, SHA-256), and raster-based unadjusted "
+                            "baseline with UNC_BSL = 0.654·t·SE/mean.")
         self.canRunInBackground = False
 
     # ── parameters (mirror the Colab §1 form) ────────────────────────────────
@@ -187,14 +191,14 @@ class STARRBaselineTool(object):
         add("donor_extent_km", "Donor extent around PA edge", "GPString", "full",
             optional=True, filter_list=["full", "5", "10", "20", "30", "40", "50", "60"])
         # matching parameters
-        add("k_neighbours", "K neighbours (K:1 matching)", "GPLong", 10, optional=True)
-        add("knn_query_candidates", "KNN query candidates", "GPLong", 150, optional=True)
+        add("k_neighbours", "Matching ratio k (PSM, with replacement) — part of the pre-registered spec", "GPLong", 10, optional=True)
+        add("knn_query_candidates", "PS candidates screened per activity pixel", "GPLong", 150, optional=True)
         add("n_donor_sample", "Donor sample cap (0 = all)", "GPLong", 800000, optional=True)
         # Step 05
         add("run_step_05", "Run Step 05 (baseline / CI / UNCBSL)", "GPBoolean", True, optional=True)
         add("t0_year", "T0 year", "GPLong", 2018, optional=True)
         add("monitoring_year", "Monitoring year", "GPLong", 2022, optional=True)
-        add("min_monitoring_period_years", "Min monitoring period (years)", "GPDouble", 4.0, optional=True)
+        add("min_monitoring_period_years", "Phase 2 start (Year after T0; <=4, <=9 under the §7.3.7.3(a) exception)", "GPDouble", 4.0, optional=True)
         add("project_area_ha", "Project area (ha)", "GPDouble", 15713.91, optional=True)
         add("raster_units", "AGB raster units", "GPString", "AGB_Mg_ha",
             optional=True, filter_list=["AGB_Mg_ha", "tC_ha"])
@@ -206,6 +210,7 @@ class STARRBaselineTool(object):
         add("block_size_m", "Spatial block size (m)", "GPDouble", 500.0, optional=True)
         add("root_to_shoot_ratio", "Root:shoot ratio R  (AGB→C: C = AGB × CF × (1+R); set 0 if raster is already total carbon)", "GPDouble", 0.4, optional=True)
         add("biomass_to_carbon_fraction", "Carbon fraction CF", "GPDouble", 0.47, optional=True)
+        _add_starr_v1_params(add)
         return P
 
     def isLicensed(self):
@@ -269,13 +274,12 @@ class STARRBaselineTool(object):
 
             backend = _install_parquet_fallback()
             arcpy.AddMessage(f"Parquet backend: {backend}")
+            _apply_starr_v1_env(val, sval)   # before loading the steps (read at import)
             gio = _load("starr_geo_io", "starr_geo_io.py")
             s02 = _load("s02", "02_STARR_matching_data_weights.py", _STEPS)
             s03 = _load("s03", "03_STARR_twin_test_selection.py", _STEPS)
             s05 = _load("s05", "05_STARR_baseline_confidence_interval_UNCBSL.py", _STEPS)
-            _sk = getattr(s02.NearestNeighbors, "__module__", "") != "_sklearn_fallback"
-            arcpy.AddMessage(f"Modules loaded (scikit-learn present: {_sk}; "
-                             f"else numpy/scipy fallback — identical results).")
+            arcpy.AddMessage("Modules loaded (numpy/scipy only).")
 
             # matching parameters (fresh process — plain attribute set is enough)
             s02.K_NEIGHBOURS = k_neighbours
@@ -311,17 +315,17 @@ class STARRBaselineTool(object):
                 messages=arcpy)
 
             # ── STEP 02 — matching (identical core) ───────────────────────────
-            arcpy.AddMessage("\n[STEP 02] Hard-caliper Mahalanobis KNN matching...")
+            arcpy.AddMessage("\n[STEP 02] Pre-registered propensity-score matching...")
             d02 = os.path.join(out_dir, "02_matching")
             matched_df, weights, imp_df, smd_df, figs02, out02 = s02.run_matching_step(
                 base_dirs=[d01], output_dir=d02,
                 proj_df=proj_df, donor_df=donor_df, meta=meta, verbose=True)
-            arcpy.AddMessage(f"  Matched rows : {len(matched_df):,}")
+            arcpy.AddMessage(f"  Matched pairs : {len(matched_df):,}")
             if not smd_df.empty:
                 arcpy.AddMessage(f"  SMD max      : {round(float(smd_df['SMD'].max()), 4)}")
 
             # ── STEP 03 — twin / parallel-trends test (identical core) ────────
-            arcpy.AddMessage("\n[STEP 03] Twin / parallel-trends test...")
+            arcpy.AddMessage("\n[STEP 03] Pre-registered pre-trend test (slope equivalence + placebo)...")
             d03 = os.path.join(out_dir, "03_twin_test")
             all_pairs, twin_pixels, twin_report, figs03, out03 = s03.run_twin_test(
                 base_dirs=[out02], output_dir=d03,
@@ -332,16 +336,19 @@ class STARRBaselineTool(object):
             arcpy.AddMessage("\n[STEP 04] Locking reference area...")
             d04 = os.path.join(out_dir, "04_reference_area")
             os.makedirs(d04, exist_ok=True)
-            manifest = _build_reference_manifest(twin_pixels, meta, project_name, run_id_full)
-            with open(os.path.join(d04, "reference_area_FINAL_manifest.json"), "w") as fh:
-                json.dump(manifest, fh, indent=2)
+            _ms = _read_json(os.path.join(d02, "matching_summary.json"))
+            _check_lock_allowed(_ms, twin_report)
             _write_reference_outputs(arcpy, twin_pixels, d04, meta)
+            manifest = _build_reference_manifest(twin_pixels, meta, project_name, run_id_full,
+                                                 matching_summary=_ms, twin_report=twin_report, d04=d04)
+            with open(os.path.join(d04, "reference_area_FINAL_manifest.json"), "w") as fh:
+                json.dump(manifest, fh, indent=2, default=str)
             arcpy.AddMessage(f"  Reference pixels (unique) : "
                              f"{manifest['reference_area_definition'].get('n_unique_pixels')}")
 
             # ── STEP 05 — baseline / CI / UNCBSL (identical math, GDAL sampling)
             if run_step_05:
-                arcpy.AddMessage("\n[STEP 05] Unadjusted baseline + CI90 / UNCBSL...")
+                arcpy.AddMessage("\n[STEP 05] Unadjusted baseline + UNC_BSL (STARR v1.0)...")
                 # monkeypatch the samplers → GDAL, keep every downstream number
                 s05.sample_raster_values = gio.sample_raster_values
                 s05.raster_pixel_area_ha = gio.raster_pixel_area_ha
@@ -364,16 +371,17 @@ class STARRBaselineTool(object):
                     twin_df=twin_pixels, project_df=None,
                     project_area_ha=project_area_ha,
                     manifest=manifest,
-                    monitoring_period_years=float(monitoring_year - t0_year),
                     t0_year=t0_year, monitoring_year=monitoring_year,
                     min_monitoring_period_years=min_period,
                     use_conservative_block_ci=bool(val("use_block_ci")),
                     spatial_block_size_m=float(val("block_size_m") or 500.0),
-                    project_name=project_name, run_id=run_id_full, verbose=True)
+                    project_name=project_name, run_id=run_id_full, verbose=True,
+                    **_step05_v1_kwargs(val))
                 summ = summ if isinstance(summ, dict) else {}
                 arcpy.AddMessage("  --- Unadjusted baseline ---")
-                for kk in ("delta_C_ref_y_tC_ha_yr", "BL_unadj_period_tCO2e",
-                           "mean_deltaC_project_weighted_tC_ha_yr", "uncbsl_percent"):
+                for kk in ("delta_C_ref_y_raw_tC_ha_yr", "delta_C_ref_y_tC_ha_yr", "uncbsl_fraction",
+                           "years_in_phase2", "BR_unadj_tCO2e", "BR_crediting_tCO2e",
+                           "mean_deltaC_project_weighted_tC_ha_yr", "compliance_issues"):
                     if kk in summ:
                         arcpy.AddMessage(f"    {kk}: {summ[kk]}")
                 _bs = report.get("biomass_statistics", {}) if isinstance(report, dict) else {}
@@ -414,10 +422,11 @@ class STARRStep05Tool(object):
     manifest (Step 04) from the run folder and samples the AGB rasters."""
 
     def __init__(self):
-        self.label = "STARR — Step 05 only (baseline / CI / UNCBSL)"
-        self.description = ("Recompute the raster-based unadjusted baseline, CI90 "
-                            "and UNCBSL for an existing run (reuses Steps 03/04 "
-                            "outputs; no re-matching).")
+        self.label = "STARR — Step 05 only (baseline / UNC_BSL)"
+        self.description = ("Recompute the raster-based unadjusted baseline and "
+                            "UNC_BSL for an existing locked run at a new verification "
+                            "(reuses Steps 03/04 outputs; no re-matching; re-checks "
+                            "the Reference Area hashes).")
         self.canRunInBackground = False
 
     def getParameterInfo(self):
@@ -439,7 +448,7 @@ class STARRStep05Tool(object):
         add("run_id", "Run ID", "GPString", "run")
         add("t0_year", "T0 year", "GPLong", 2018)
         add("monitoring_year", "Monitoring year", "GPLong", 2022)
-        add("min_monitoring_period_years", "Min monitoring period (years)", "GPDouble", 4.0, optional=True)
+        add("min_monitoring_period_years", "Phase 2 start (Year after T0; <=4, <=9 under the §7.3.7.3(a) exception)", "GPDouble", 4.0, optional=True)
         add("project_area_ha", "Project area (ha)", "GPDouble", 15713.91)
         add("raster_units", "AGB raster units", "GPString", "AGB_Mg_ha",
             optional=True, filter_list=["AGB_Mg_ha", "tC_ha"])
@@ -451,6 +460,7 @@ class STARRStep05Tool(object):
         add("block_size_m", "Spatial block size (m)", "GPDouble", 500.0, optional=True)
         add("root_to_shoot_ratio", "Root:shoot ratio R  (AGB→C: C = AGB × CF × (1+R); set 0 if raster is already total carbon)", "GPDouble", 0.4, optional=True)
         add("biomass_to_carbon_fraction", "Carbon fraction CF", "GPDouble", 0.47, optional=True)
+        _add_starr_v1_params(add, matching=False)
         return P
 
     def isLicensed(self):
@@ -495,6 +505,7 @@ class STARRStep05Tool(object):
             backend = _install_parquet_fallback()
             arcpy.AddMessage(f"Parquet backend: {backend}")
             gio = _load("starr_geo_io", "starr_geo_io.py")
+            _apply_starr_v1_env(val, sval, matching=False)
             s05 = _load("s05", "05_STARR_baseline_confidence_interval_UNCBSL.py", _STEPS)
 
             s05.sample_raster_values = gio.sample_raster_values
@@ -518,15 +529,16 @@ class STARRStep05Tool(object):
                 twin_df=None, project_df=None,          # reloaded from 03_twin_test
                 manifest=None,                          # reloaded from 04_reference_area
                 project_area_ha=project_area_ha,
-                monitoring_period_years=float(monitoring_year - t0_year),
                 t0_year=t0_year, monitoring_year=monitoring_year,
                 min_monitoring_period_years=min_period,
                 use_conservative_block_ci=bool(val("use_block_ci")),
                 spatial_block_size_m=float(val("block_size_m") or 500.0),
-                project_name=project_name, run_id=run_id, verbose=True)
+                project_name=project_name, run_id=run_id, verbose=True,
+                **_step05_v1_kwargs(val))
             summ = summ if isinstance(summ, dict) else {}
-            for kk in ("delta_C_ref_y_tC_ha_yr", "BL_unadj_period_tCO2e",
-                       "mean_deltaC_project_weighted_tC_ha_yr", "uncbsl_percent"):
+            for kk in ("delta_C_ref_y_raw_tC_ha_yr", "delta_C_ref_y_tC_ha_yr", "uncbsl_fraction",
+                       "years_in_phase2", "BR_unadj_tCO2e", "BR_crediting_tCO2e",
+                       "mean_deltaC_project_weighted_tC_ha_yr", "compliance_issues"):
                 if kk in summ:
                     arcpy.AddMessage(f"    {kk}: {summ[kk]}")
             _bs = report.get("biomass_statistics", {}) if isinstance(report, dict) else {}
@@ -570,23 +582,133 @@ def _agb_spec(t0_path, y_path, units):
     }
 
 
-def _build_reference_manifest(twin_pixels, meta, project_name, run_id):
-    import numpy as np
+def _add_starr_v1_params(add, matching=True):
+    """Parameters introduced for STARR v1.0 (appended, so older .atbx bindings by
+    name keep working)."""
+    if matching:
+        add("matching_spec_json", "Matching specification JSON (overrides the default pre-registered spec)", "DEFile", optional=True)
+        add("registered_spec_json", "Registered matching_specification.json to enforce (no spec search)", "DEFile", optional=True)
+    add("previous_monitoring_year", "Previous monitoring year (blank = T0, first verification)", "GPLong", optional=True)
+    add("phase1_exception", "Phase 1 exception §7.3.7.3(a) (arid/high-latitude/high-elevation: Phase 2 up to Year 9)", "GPBoolean", False, optional=True)
+    add("carbon_model_rmse_tC_ha", "Carbon model RMSE vs independent validation (tC/ha) — STARR 36", "GPDouble", optional=True)
+    add("carbon_model_prediction_se", "OR: model prediction SE of the mean rate (tC/ha/yr)", "GPDouble", optional=True)
+    add("carbon_model_bias_tC_ha", "Carbon model mean bias (tC/ha) — STARR 2", "GPDouble", optional=True)
+    add("carbon_model_bias_se_tC_ha", "SE of the carbon model bias (tC/ha)", "GPDouble", optional=True)
+    add("luc_map_overall_accuracy", "LUC map overall accuracy (0-1) — §15.10", "GPDouble", optional=True)
+    add("ra_cloud_cover_pct", "Cloud cover over the Reference Area (%) — §15.10", "GPDouble", optional=True)
+    add("diagnostic_run", "Diagnostic run (allows missing tenure / model error; outputs flagged NON-COMPLIANT)", "GPBoolean", False, optional=True)
+
+
+def _apply_starr_v1_env(val, sval, matching=True):
+    def _opt(name):
+        try:
+            return sval(name)
+        except Exception:
+            return None
+    try:
+        diag = bool(val("diagnostic_run"))
+    except Exception:
+        diag = False
+    os.environ["STARR_DIAGNOSTIC_RUN"] = "1" if diag else "0"
+    if matching:
+        for env, name in (("STARR_SPEC_PATH", "matching_spec_json"),
+                          ("STARR_REGISTERED_SPEC", "registered_spec_json")):
+            v = _opt(name)
+            if v:
+                os.environ[env] = v
+            else:
+                os.environ.pop(env, None)
+
+
+def _step05_v1_kwargs(val):
+    def _v(name):
+        try:
+            return val(name)
+        except Exception:
+            return None
+    cm = {}
+    for key, name in (("rmse_tC_ha", "carbon_model_rmse_tC_ha"),
+                      ("prediction_se_rate_tC_ha_yr", "carbon_model_prediction_se"),
+                      ("bias_tC_ha", "carbon_model_bias_tC_ha"),
+                      ("bias_se_tC_ha", "carbon_model_bias_se_tC_ha")):
+        v = _v(name)
+        if v is not None:
+            cm[key] = float(v)
+    prev = _v("previous_monitoring_year")
+    return {
+        "previous_monitoring_year": int(prev) if prev else None,
+        "phase1_exception": bool(_v("phase1_exception") or False),
+        "carbon_model": cm,
+        "luc_map_overall_accuracy": _v("luc_map_overall_accuracy"),
+        "reference_area_cloud_cover_pct": _v("ra_cloud_cover_pct"),
+    }
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _check_lock_allowed(matching_summary, twin_report):
+    """STARR v1.0: lock only a valid match that passed the pre-trend test (no override)."""
+    if not matching_summary or matching_summary.get("matching_valid") is not True:
+        raise RuntimeError(
+            "STEP 04 blocked: Step 02 match INVALID under the pre-registered specification "
+            f"(SMD_max={None if not matching_summary else matching_summary.get('SMD_max')}, "
+            f"NDVI equivalence={None if not matching_summary else matching_summary.get('pre_activity_vegetation_equivalent')}). "
+            "STARR §7.3.4.7 / A1.3.3: revise the pre-registered design or declare Track 1 unsuitable.")
+    if not twin_report or twin_report.get("twin_test_compliant") is not True:
+        raise RuntimeError(
+            "STEP 04 blocked: the pre-registered pre-trend test did not pass (STARR §7.3.4.10, A1.3.5). "
+            "Selecting a more favourable subset of pairs is not permitted.")
+
+
+def _build_reference_manifest(twin_pixels, meta, project_name, run_id,
+                              matching_summary=None, twin_report=None, d04=None):
+    import hashlib
+    from datetime import datetime, timezone
     n_unique = None
     if {"ref_lon", "ref_lat"}.issubset(twin_pixels.columns):
         n_unique = int(twin_pixels[["ref_lon", "ref_lat"]].drop_duplicates().shape[0])
     px_ha = meta.get("pixel_area_ha")
     total_ha = (float(n_unique) * float(px_ha)) if (n_unique and px_ha) else None
+    sha = {}
+    if d04 and os.path.isdir(d04):
+        for f in sorted(os.listdir(d04)):
+            fp = os.path.join(d04, f)
+            if os.path.isfile(fp) and not f.endswith("_manifest.json") and not f.endswith(".log"):
+                h = hashlib.sha256()
+                with open(fp, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                sha[f] = h.hexdigest()
+    start = meta.get("t0_year")
+    ms = matching_summary or {}
     return {
         "project_name": project_name,
         "run_id": run_id,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "methodology": "GS4GG PAA M400-20 STARR v1.0 — Track 1 SEMDB",
         "lock_status": "LOCKED",
-        "area_source": "twin_tested_reference_pixels",
+        "area_source": "matched_reference_pixels_passing_pretrend_test",
         "reference_area_definition": {
             "n_unique_pixels": n_unique,
             "pixel_area_ha": px_ha,
             "total_ha": total_ha,
+            "validity_years": 10,
         },
+        "baseline_validity_period": {
+            "baseline_validity_years": 10,
+            "start_year": int(start) if start else None,
+            "end_year": int(start) + 10 if start else None,
+        },
+        "matching_specification_sha256": ms.get("specification_sha256"),
+        "matching_valid": ms.get("matching_valid"),
+        "twin_test_compliant": (twin_report or {}).get("twin_test_compliant"),
+        "files_sha256": sha,
     }
 
 

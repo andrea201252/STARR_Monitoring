@@ -19,6 +19,12 @@ Each extent generates an isolated output directory (run_id includes the suffix).
 
 Step 02 is intentionally called with donor_df=None.
 Step 05 requires the monitored carbon stock change (controlled externally).
+
+STARR v1.0: Step 02 (propensity score matching) and Step 03 (pre-registered
+pre-trend tests) must both pass before Step 04 locks the Reference Area. When
+they do not, main() stops after Step 03 and returns the diagnostics with
+summary["reference_area_locked"] = False (§7.3.4.10: revise the design or
+Track 1 is unsuitable). Step 05 is never run on an unlocked Reference Area.
 """
 
 import gc
@@ -145,10 +151,18 @@ def main(run_step_05: bool = True,
     gc.collect()
 
     # ── STEP 04 ───────────────────────────────────────────────────────
-    bounds_gdf, mon_gdf, fig04, out04, manifest = s04.run_reference_area_lock(
-        base_dirs=[out03], passed_df=twin_pixels, meta=meta,
-        twin_report=twin_report,
-    )
+    # Blocked (RuntimeError) unless matching_valid and twin_test_compliant.
+    try:
+        bounds_gdf, mon_gdf, fig04, out04, manifest = s04.run_reference_area_lock(
+            base_dirs=[out03], passed_df=twin_pixels, meta=meta,
+            twin_report=twin_report,
+        )
+        lock_error = None
+    except RuntimeError as exc:
+        print(f"\n[STOP] Reference Area NOT locked: {exc}")
+        out04, manifest, lock_error = None, {}, str(exc)
+
+    match_summary = s04.load_matching_summary([out02]) or {}
 
     # Aggregate metrics for the 00b comparator
     _ext = meta.get("donor_extent_km", donor_extent_km)
@@ -162,8 +176,10 @@ def main(run_step_05: bool = True,
         "meets_3x_guideline":    meta.get("meets_3x_guideline", None),
         "meets_3x_guideline_area": meta.get("meets_3x_guideline_area", None),
         "matched_n":             int(len(matched_df)),
-        "match_coverage_pct":    round(
-            len(matched_df) / max(1, len(all_pairs)) * 100, 2),
+        "match_coverage_pct":    match_summary.get("activity_units_retained_pct"),
+        "matching_valid":        match_summary.get("matching_valid"),
+        "matching_compliance_issues": match_summary.get("compliance_issues"),
+        "specification_sha256":  match_summary.get("specification_sha256"),
         "smd_max":               float(smd_df["SMD"].max()) if not smd_df.empty else None,
         "smd_all_passed":        bool(smd_df["passed"].all()) if not smd_df.empty else None,
         "twin_pass_n":           int(len(twin_pixels)),
@@ -171,17 +187,21 @@ def main(run_step_05: bool = True,
             len(twin_pixels) / max(1, len(all_pairs)) * 100, 2),
         "twin_aggregate_passed": twin_report.get("aggregate_twin_passed", None),
         "twin_test_compliant":   twin_report.get("twin_test_compliant", None),
+        "reference_area_locked": lock_error is None,
+        "reference_area_lock_error": lock_error,
         "reference_area_ha":     float(manifest.get("reference_area_definition", {})
                                        .get("total_ha", 0)),
+        "baseline_validity_period": manifest.get("baseline_validity_period"),
         "out01": str(out01),
         "out02": str(out02),
         "out03": str(out03),
-        "out04": str(out04),
+        "out04": str(out04) if out04 is not None else "",
     }
 
-    if not run_step_05:
-        print(f"\n[STOP] Stopped after Step 04. "
-              f"Step 05 requires the carbon stock change data.")
+    if lock_error is not None or not run_step_05:
+        if lock_error is None:
+            print(f"\n[STOP] Stopped after Step 04. "
+                  f"Step 05 requires the carbon stock change data.")
         return {
             "01_extract":        out01,
             "02_matching":       out02,
@@ -198,21 +218,22 @@ def main(run_step_05: bool = True,
     control_pixels, project_pixels, ci_summary, report, fig05, out05 = \
         s05.run_baseline_ci_uncbsl()
 
-    # BL_unadj,y = ΔC_ref,y × A_project  (GS STARR Eq 31a) — absolute tCO2e, NOT fractions.
-    # Keys produced by build_unadjusted_baseline_summary (exposed by the Step 05 summary dict).
-    summary["BL_unadj_y_tCO2e"]       = ci_summary.get("BL_unadj_y_tCO2e")
-    summary["BL_unadj_period_tCO2e"]  = ci_summary.get("BL_unadj_period_tCO2e")
-    summary["delta_C_ref_y_tC_ha_yr"] = ci_summary.get("delta_C_ref_y_tC_ha_yr")
-    summary["project_area_ha"]        = ci_summary.get("project_area_ha_used")
-    # CI extremes (tC/ha/yr at pixel level — per-unit-area values for diagnostics)
-    summary["ci90_lower_tC_ha_yr"]    = ci_summary.get(
-        "ci90_lower_final_tC_ha_yr", ci_summary.get("ci90_lower_tC_ha_yr"))
-    summary["ci90_mean_tC_ha_yr"]     = ci_summary.get("mean_deltaC_control_tC_ha_yr")
-    summary["ci90_upper_tC_ha_yr"]    = ci_summary.get(
-        "ci90_upper_final_tC_ha_yr", ci_summary.get("ci90_upper_tC_ha_yr"))
-    summary["uncbsl_fraction"]        = ci_summary.get("uncbsl_fraction")
-    summary["uncbsl_status"]          = ci_summary.get("uncbsl_status")
-    summary["out05"]                  = str(out05)
+    # STARR v1.0 Eq. 3: BR_unadj = ΔC_BSL × A × T(Phase 2 years) × 44/12;
+    # BR_crediting = BR_unadj × (1 + UNC_BSL) (Eq. 5, §7.6.1). Absolute tCO2e.
+    summary["delta_C_ref_y_tC_ha_yr"]     = ci_summary.get("delta_C_ref_y_tC_ha_yr")
+    summary["delta_C_ref_y_raw_tC_ha_yr"] = ci_summary.get("delta_C_ref_y_raw_tC_ha_yr")
+    summary["years_in_phase2"]            = ci_summary.get("years_in_phase2")
+    summary["BR_unadj_tCO2e"]             = ci_summary.get("BR_unadj_tCO2e")
+    summary["BR_crediting_tCO2e"]         = ci_summary.get("BR_crediting_tCO2e")
+    summary["project_area_ha"]            = ci_summary.get("project_area_ha_used")
+    # UNC_BSL interval (tC/ha/yr): mean ± 0.654 · t95 · SE
+    summary["unc_lower_tC_ha_yr"]         = ci_summary.get("unc_lower_tC_ha_yr")
+    summary["unc_mean_tC_ha_yr"]          = ci_summary.get("mean_deltaC_control_tC_ha_yr")
+    summary["unc_upper_tC_ha_yr"]         = ci_summary.get("unc_upper_tC_ha_yr")
+    summary["UNC_BSL"]                    = ci_summary.get("UNC_BSL")
+    summary["uncbsl_status"]              = ci_summary.get("uncbsl_status")
+    summary["step05_compliance_issues"]   = ci_summary.get("compliance_issues")
+    summary["out05"]                      = str(out05)
 
     return {
         "01_extract":          out01,
@@ -220,7 +241,7 @@ def main(run_step_05: bool = True,
         "03_twin_test":        out03,
         "04_reference_area":   out04,
         "05_baseline_CI":      out05,
-        "ci90_uncbsl_summary": ci_summary,
+        "uncbsl_summary":      ci_summary,
         "summary":             summary,
     }
 

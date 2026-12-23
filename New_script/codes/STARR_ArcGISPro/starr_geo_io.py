@@ -6,7 +6,7 @@ Design
 ------
 The heavy statistical core (Step 02 matching, Step 03 twin test, Step 05 CI /
 UNCBSL / baseline math) is REUSED UNCHANGED from the Colab modules — same
-numpy / pandas / scikit-learn / scipy code, therefore numerically identical
+numpy / pandas / scipy code (no scikit-learn), therefore numerically identical
 results. Only the *I/O layer* (raster reading + point sampling + vector output),
 which in Colab used `rasterio` / `geopandas`, is re-implemented here on top of
 `osgeo.gdal` / `osgeo.ogr` / `pyproj`, ALL of which ship inside the ArcGIS Pro

@@ -6,8 +6,11 @@
 # is on static covariates, not on AGB). Saves the results in a dedicated
 # folder, distinct by input and by years, + a master comparison CSV/JSON.
 #
-# Implemented requests:
-#   - ALLOW_NEGATIVE_BASELINE = True  (baseline computed even if <= 0, PM request)
+# STARR v1.0: a negative ΔC_ref is always set to zero (§7.5.2, §7.7.4);
+# the raw negative value stays in the outputs as a diagnostic only.
+# The carbon-model prediction error (STARR 36) must be supplied in
+# CARBON_MODEL_BY_SOURCE below, otherwise Step 05 blocks the run
+# (set s05.DIAGNOSTIC_RUN = True only for exploratory comparisons).
 #   - ROOT_TO_SHOOT_RATIO     = 0.4   (shrubland)
 # =====================================================================
 import json, time, traceback
@@ -26,11 +29,20 @@ _area_ha = float(globals().get('PROJECT_AREA_HA_RESOLVED',
                                 globals().get('PROJECT_AREA_HA', 0.0)))
 assert _area_ha > 0, "PROJECT_AREA_HA not resolved (>0)."
 
-# ── Explicit overrides requested ─────────────────────────────────────
-s05.ALLOW_NEGATIVE_BASELINE = True       # baseline even below zero (PM)
+# ── Explicit overrides ───────────────────────────────────────────────
 s05.ROOT_TO_SHOOT_RATIO     = 0.4        # shrubland BGB
-print(f"ALLOW_NEGATIVE_BASELINE = {s05.ALLOW_NEGATIVE_BASELINE} | "
-      f"ROOT_TO_SHOOT_RATIO = {s05.ROOT_TO_SHOOT_RATIO}")
+print(f"ROOT_TO_SHOOT_RATIO = {s05.ROOT_TO_SHOOT_RATIO} | "
+      f"DIAGNOSTIC_RUN = {s05.DIAGNOSTIC_RUN}")
+
+# Carbon-model accuracy per AGB source (independent validation, A1.5.2-A1.5.7).
+# Fill in rmse_tC_ha (or prediction_se_rate_tC_ha_yr) for each source before a
+# compliant run; None → Step 05 blocks unless s05.DIAGNOSTIC_RUN is True.
+CARBON_MODEL_BY_SOURCE = {
+    'GEDI_embedding':      {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+    'multiyear_embedding': {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+    'standard':            {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+    'phenology':           {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+}
 
 DRY_RUN = False   # True = only checks the existence of the files, does not run
 
@@ -93,23 +105,27 @@ def _curate(src_key, y0, y1, s):
         'period_years':          y1 - y0,
         'mean_ctrl_raw_tC_ha_yr':   s.get('unadjusted_baseline_mean_raw_tC_ha_yr'),
         'delta_C_ref_tC_ha_yr':     s.get('delta_C_ref_y_tC_ha_yr'),
-        'BL_unadj_tCO2e_period':    s.get('BL_unadj_period_tCO2e'),
-        'BL_unadj_tC_period':       s.get('BL_unadj_period_tC'),
+        'delta_C_ref_raw_tC_ha_yr': s.get('delta_C_ref_y_raw_tC_ha_yr'),
+        'years_in_phase2':          s.get('years_in_phase2'),
+        'BR_unadj_tCO2e_period':    s.get('BR_unadj_tCO2e'),
+        'BR_crediting_tCO2e_period': s.get('BR_crediting_tCO2e'),
+        'BR_unadj_tC_period':       s.get('BR_unadj_tC'),
         'project_tC_period':        proj_tC,
         'project_tCO2e_period':     (proj_tC * _co2e) if proj_tC is not None else None,
         'surplus_tC_period':        surp_tC,
         'surplus_tCO2e_period':     (surp_tC * _co2e) if surp_tC is not None else None,
         'uncbsl_percent':           s.get('uncbsl_percent'),
         'uncbsl_fraction':          s.get('uncbsl_fraction'),
-        'ci90_final_tC_ha_yr':      s.get('ci90_abs_final_tC_ha_yr'),
-        'ci90_final_total_tC_period': s.get('ci90_abs_final_total_tC_period'),
-        'ci90_final_source':        s.get('ci90_final_source'),
+        'unc_halfwidth_tC_ha_yr':   s.get('unc_halfwidth_tC_ha_yr'),
+        'se_total_tC_ha_yr':        s.get('se_total_tC_ha_yr'),
+        'se_sampling_source':       s.get('se_sampling_source'),
         'n_ctrl_rows':              s.get('n_control_matched_valid_rows'),
         'n_ctrl_eff_se':            s.get('n_control_effective_for_se'),
         'n_pa_unique':              s.get('n_project_unique_pixels_represented'),
         'project_area_ha':          s.get('project_area_ha'),
-        'baseline_status':          s.get('baseline_uncertainty_adjustment_status'),
-        'allow_negative_baseline':  s.get('allow_negative_baseline'),
+        'UNC_BSL_status':           s.get('UNC_BSL_status'),
+        'negative_rate_set_to_zero': s.get('negative_rate_set_to_zero'),
+        'compliance_issues':        '; '.join(s.get('compliance_issues') or []),
     }
 
 rows, skipped, errors = [], [], []
@@ -150,13 +166,11 @@ for src_key, cfg in AGB_SOURCES.items():
                 use_all_matched_rows        = USE_ALL_MATCHED_ROWS,
                 use_matched_project_rows    = USE_MATCHED_PROJECT_ROWS,
                 manifest                    = _manifest,
-                monitoring_period_years     = float(y1 - y0),
                 t0_year                     = y0,
                 monitoring_year             = y1,
-                min_monitoring_period_years = MIN_MONITORING_PERIOD_YEARS,
                 use_conservative_block_ci   = USE_CONSERVATIVE_BLOCK_CI,
                 spatial_block_size_m        = SPATIAL_BLOCK_SIZE_M,
-                allow_negative_baseline     = True,
+                carbon_model                = CARBON_MODEL_BY_SOURCE.get(src_key),
                 verbose                     = False,
             )
             row = _curate(src_key, y0, y1, ci_summary)
@@ -165,7 +179,7 @@ for src_key, cfg in AGB_SOURCES.items():
             with open(out_dir / 'ci_summary.json', 'w') as f:
                 json.dump(ci_summary, f, indent=2, default=str)
             print(f"[{n_done}/{n_total}] OK   {tag} | "
-                  f"BL={row['BL_unadj_tCO2e_period']:,.0f}  "
+                  f"BR_crediting={row['BR_crediting_tCO2e_period']:,.0f}  "
                   f"surplus={row['surplus_tCO2e_period']:,.0f} tCO2e")
         except Exception as e:
             errors.append({'run': tag, 'error': str(e)})
@@ -193,4 +207,6 @@ if errors:
 with open(BATCH_DIR / 'batch_log.json', 'w') as f:
     json.dump({'completed': len(rows), 'skipped': skipped, 'errors': errors,
                'periods': PERIODS, 'sources': list(AGB_SOURCES.keys()),
-               'allow_negative_baseline': True, 'root_to_shoot_ratio': 0.4}, f, indent=2)
+               'negative_baseline_rule': 'set_to_zero (STARR v1.0 §7.5.2)',
+               'carbon_model_by_source': CARBON_MODEL_BY_SOURCE,
+               'root_to_shoot_ratio': 0.4}, f, indent=2)
