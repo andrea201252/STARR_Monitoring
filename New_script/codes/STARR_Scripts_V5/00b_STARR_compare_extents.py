@@ -20,12 +20,20 @@ Or from a notebook:
   s00b = importlib.util.module_from_spec(m); m.loader.exec_module(s00b)
   results = s00b.run_comparison()
 
-Sufficiency criteria (all 4 must be satisfied)
+Sufficiency criteria (all must be satisfied)
 ─────────────────────────────────────────────────────────────
   n_donor / n_project ≥ 3     (STARR guideline)
-  match_coverage_pct  ≥ 90%   (Step 02)
-  twin_pass_pct       ≥ 30%   (Step 03)
-  smd_max             ≤ 0.10  (Step 02)
+  match_coverage_pct  ≥ 90%   (Step 02, share of Activity Area units matched;
+                               project heuristic, not a STARR threshold)
+  matching_valid      = True  (Step 02: SMD < 0.1, Table 11 exact/tolerances,
+                               pre-activity NDVI equivalence TOST)
+  twin_test_compliant = True  (Step 03: pre-registered slope-equivalence +
+                               placebo tests, §7.3.4.10 / A1.3.5)
+  smd_max             < 0.10  (Step 02)
+
+STARR v1.0 does not allow trimming of pairs after the pre-trend test, so the
+former "twin_pass_pct ≥ 30%" criterion no longer applies (Step 03 keeps the full
+matched set).
 """
 
 import os
@@ -59,7 +67,6 @@ BASE_DIR_CANDIDATES = []
 # Sufficiency thresholds
 THRESH_RATIO_3X       = 3.0
 THRESH_MATCH_COV_PCT  = 90.0
-THRESH_TWIN_PASS_PCT  = 30.0
 THRESH_SMD_MAX        = 0.10
 
 # Output folder structure — CONFIGURABLE FROM THE NOTEBOOK.
@@ -138,8 +145,14 @@ def extract_metrics(run_result: dict) -> dict:
     ratio_count = n_donor / max(n_project, 1)
     ratio       = float(ratio_area) if ratio_area is not None else ratio_count
     ratio_is_area = ratio_area is not None
-    match_cov   = n_matched / max(n_project, 1) * 100.0
+    match_cov   = float(rep02.get("activity_units_retained_pct",
+                                  n_matched / max(n_project, 1) * 100.0))
     twin_pct    = n_twin    / max(n_input,   1) * 100.0
+    matching_valid = bool(rep02.get("matching_valid", False))
+    veg = rep02.get("pre_activity_vegetation_test") or {}
+    veg_diff, veg_margin = veg.get("diff"), veg.get("margin_applied")
+    veg_ratio = (abs(float(veg_diff)) / float(veg_margin)
+                 if veg_diff is not None and veg_margin else None)
     ref_ha      = float(rep04.get("reference_area_definition", {})
                         .get("total_ha", s.get("reference_area_ha", 0)))
 
@@ -149,12 +162,11 @@ def extract_metrics(run_result: dict) -> dict:
                  else ratio >= THRESH_RATIO_3X)
     ok_ratio  = bool(ok_ratio)
     ok_match  = match_cov >= THRESH_MATCH_COV_PCT
-    ok_twin   = twin_pct  >= THRESH_TWIN_PASS_PCT
-    ok_smd    = smd_max   <= THRESH_SMD_MAX
+    ok_smd    = smd_max   <  THRESH_SMD_MAX
     # B4: the twin must be compliant, not just "selected".
     twin_compliant = bool(rep03.get("twin_test_compliant",
                                     rep03.get("aggregate_twin_passed", False)))
-    sufficient = ok_ratio and ok_match and ok_twin and ok_smd and twin_compliant
+    sufficient = ok_ratio and ok_match and matching_valid and ok_smd and twin_compliant
 
     return {
         "extent_km":           s.get("donor_extent_km", "?"),
@@ -172,11 +184,15 @@ def extract_metrics(run_result: dict) -> dict:
         "twin_pass_pct":       round(twin_pct, 2),
         "twin_aggregate_ok":   bool(rep03.get("aggregate_twin_passed", False)),
         "twin_test_compliant": twin_compliant,
+        "matching_valid":      matching_valid,
+        "ndvi_diff_over_margin": veg_ratio,
+        "ndvi_equivalent":     bool(veg.get("equivalent", False)),
+        "reference_area_locked": bool(s.get("reference_area_locked", bool(rep04))),
         "reference_area_ha":   round(ref_ha, 2),
         "criteria": {
             "ratio_3x":        bool(ok_ratio),
             "match_cov_90pct": bool(ok_match),
-            "twin_pass_30pct": bool(ok_twin),
+            "matching_valid":  matching_valid,
             "twin_compliant":  twin_compliant,
             "smd_le_010":      bool(ok_smd),
             "ALL_SUFFICIENT":  bool(sufficient),
@@ -273,22 +289,20 @@ def plot_comparison(metrics_list: list[dict],
     for xi, v in zip(x, vals):
         ax.text(xi, v + 1, f"{v:.1f}%", ha="center", va="bottom", fontsize=7)
 
-    # ── Panel C: twin_pass_pct ────────────────────────────────────────
+    # ── Panel C: pre-activity NDVI |diff| / equivalence margin ─────────
     ax = fig.add_subplot(gs[0, 2])
-    vals   = [m["twin_pass_pct"] for m in metrics_list]
-    colors = [_criterion_color(m["criteria"]["twin_pass_30pct"])
+    vals   = [m.get("ndvi_diff_over_margin") or 0.0 for m in metrics_list]
+    colors = [_criterion_color(m.get("ndvi_equivalent", False))
               for m in metrics_list]
     ax.bar(x, vals, color=colors, alpha=0.78, **bar_kw)
-    ax.axhline(THRESH_TWIN_PASS_PCT, color="#f5a623", ls="--", lw=1.8,
-               label=f"Threshold {THRESH_TWIN_PASS_PCT:.0f}%")
+    ax.axhline(1.0, color="#f5a623", ls="--", lw=1.8, label="|diff| = margin")
     ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=8)
-    ax.set_ylim(0, 105)
-    ax.set_title("C — Parallel test passed %\n(green = ≥30%)",
+    ax.set_title("C — Pre-activity NDVI |diff| / margin\n(green = TOST equivalent)",
                  fontsize=9, fontweight="bold")
-    ax.set_ylabel("% pairs with parallel trend", fontsize=8)
+    ax.set_ylabel("|Activity − Reference| / margin", fontsize=8)
     ax.legend(fontsize=7); ax.grid(axis="y", alpha=0.35, zorder=0)
     for xi, v in zip(x, vals):
-        ax.text(xi, v + 1, f"{v:.1f}%", ha="center", va="bottom", fontsize=7)
+        ax.text(xi, v, f"{v:.2f}", ha="center", va="bottom", fontsize=7)
 
     # ── Panel D: smd_max ─────────────────────────────────────────────
     ax = fig.add_subplot(gs[0, 3])
@@ -309,10 +323,10 @@ def plot_comparison(metrics_list: list[dict],
     # ── Bottom row: criteria heatmap ──────────────────────────────────
     ax2 = fig.add_subplot(gs[1, :])
     criteria_keys = ["ratio_3x", "match_cov_90pct",
-                     "twin_pass_30pct", "twin_compliant", "smd_le_010", "ALL_SUFFICIENT"]
+                     "matching_valid", "twin_compliant", "smd_le_010", "ALL_SUFFICIENT"]
     criteria_labels = [
-        "Ratio ≥3×", "Match ≥90%", "Parallel ≥30%",
-        "Parallel conf.", "SMD ≤0.10", "ALL OK ✓"
+        "Ratio ≥3×", "Match ≥90%", "Matching valid",
+        "Pre-trend test", "SMD <0.10", "ALL OK ✓"
     ]
     n_ext  = len(metrics_list)
     n_crit = len(criteria_keys)
@@ -348,7 +362,7 @@ def plot_comparison(metrics_list: list[dict],
         f"GS STARR — Donor Extent Comparison\n"
         f"Project: {metrics_list[0]['n_project']:,} px | "
         f"Thresholds: ratio≥{THRESH_RATIO_3X}× | match≥{THRESH_MATCH_COV_PCT}% | "
-        f"parallel≥{THRESH_TWIN_PASS_PCT}% | SMD≤{THRESH_SMD_MAX}",
+        f"matching valid + pre-trend test | SMD<{THRESH_SMD_MAX}",
         fontsize=10, fontweight="bold")
 
     plt.tight_layout()
@@ -455,7 +469,8 @@ def run_comparison(extents: list | None = None,
                   f"sufficient={'YES' if ok else 'NO'} | "
                   f"ratio={m['ratio_donor_project']:.1f}× | "
                   f"match={m['match_coverage_pct']:.1f}% | "
-                  f"parallel={m['twin_pass_pct']:.1f}% | "
+                  f"matching_valid={m['matching_valid']} | "
+                  f"pre_trend={m['twin_test_compliant']} | "
                   f"smd={m['smd_max']:.3f}")
         except Exception as exc:
             print(f"  ✗ ERROR extent={lbl}: {exc}")
@@ -464,7 +479,7 @@ def run_comparison(extents: list | None = None,
                 "error": str(exc),
                 "criteria": {k: False for k in
                              ["ratio_3x", "match_cov_90pct",
-                              "twin_pass_30pct", "twin_compliant", "smd_le_010", "ALL_SUFFICIENT"]},
+                              "matching_valid", "twin_compliant", "smd_le_010", "ALL_SUFFICIENT"]},
             })
 
         gc.collect()
@@ -478,7 +493,8 @@ def run_comparison(extents: list | None = None,
             f"  n_donor        = {min_suff['n_donor']:,} "
             f"({min_suff['ratio_donor_project']:.1f}× project)\n"
             f"  match_coverage = {min_suff['match_coverage_pct']:.1f}%\n"
-            f"  twin_pass      = {min_suff['twin_pass_pct']:.1f}%\n"
+            f"  matching_valid = {min_suff['matching_valid']}\n"
+            f"  pre-trend test = {min_suff['twin_test_compliant']}\n"
             f"  smd_max        = {min_suff['smd_max']:.3f}\n"
             f"  reference_area = {min_suff['reference_area_ha']:.1f} ha"
         )
@@ -488,8 +504,10 @@ def run_comparison(extents: list | None = None,
             "Suggested actions:\n"
             "  1. Increase the maximum buffer (> 60 km)\n"
             "  2. Check the quality of the Eligible_FNF and FNF18 shapefiles\n"
-            "  3. Relax PAIR_SLOPE_DIFF_MAX in Step 03 (0.005 → 0.01)\n"
-            "  4. Check the NDVI coverage in the donor TIF"
+            "  3. Check which Step 02/03 test fails (matching_summary.json, twin_test_report.json)\n"
+            "  4. Check the NDVI coverage in the donor TIF\n"
+            "  Note: pre-registered margins cannot be relaxed after outcomes are seen (A1.2.1);\n"
+            "  if no design passes, Track 1 may be unsuitable (§7.3.4.10)"
         )
 
     print(f"\n{'═'*65}")
@@ -516,7 +534,7 @@ def run_comparison(extents: list | None = None,
             "ratio_3x":           THRESH_RATIO_3X,
             "ratio_3x_note":      "applied on eligible donor area vs full PA area (Step01 meets_3x_guideline_area)",
             "match_coverage_pct": THRESH_MATCH_COV_PCT,
-            "twin_pass_pct":      THRESH_TWIN_PASS_PCT,
+            "matching_valid":     "matching_valid must be True (Step02)",
             "twin_compliant":     "twin_test_compliant must be True (Step03)",
             "smd_max":            THRESH_SMD_MAX,
         },

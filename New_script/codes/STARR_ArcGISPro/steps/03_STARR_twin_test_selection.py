@@ -1,24 +1,47 @@
 # -*- coding: utf-8 -*-
 """
 GS STARR – Track 1 SEMDB | 03_STARR_twin_test_selection.py
-STEP 03 — Aggregate Parallel Trend Test / Twin Test
-[v2 — vectorized OLS + fast make_long + single long_df construction in the iterative loop]
+STEP 03 — Pre-registered parallel pre-trend test (STARR v1.0)
 
-Changes with respect to v1
-───────────────────────
-PERF 1  _ols_vectorized: replaced the per-pixel Python loop with a full
-         numpy broadcast; handles per-row NaN masks via masked sum.
-         100-1000× faster for large sets of pairs.
-PERF 2  make_long_for_interaction: replaced the Python loop + 20× pd.concat with
-         numpy np.repeat/np.tile and a single DataFrame constructor.
-PERF 3  select_pairs_with_parallel_trend: builds valid_long_df only once;
-         the iterative loop over the fraction filters with np.isin instead of rebuilding.
+Methodology: GS4GG PAA M400-20 STARR v1.0, §7.3.4.9-7.3.4.10 and Annex 1 A1.3.5.
+
+Requirement
+-----------
+The trend of woody biomass change in the Activity and Reference Areas must be
+parallel for at least 5 years before the activity start date. The test must be
+pre-specified, address slope equivalence or placebo effects, report the test
+statistic, uncertainty and effect size, use a minimum number of observations and
+account for serial correlation. A visual comparison alone is insufficient.
+Failure requires revising the pre-registered matching design or declaring
+Track 1 unsuitable; it does not permit selecting a more favourable result.
+
+What this step does (all choices come from the pre-registered specification)
+----------------------------------------------------------------------------
+ 1. Pre-activity series: <variable_prefix>YYYY columns for the years before the
+    start date (default NDVI_; switch to annual woody-biomass bands, e.g. AGB_,
+    when available — NDVI is then reported as a proxy).
+ 2. Unit-level OLS slope over the window for every Activity Area pixel and every
+    matched reference pixel (units with fewer than min_valid_obs_per_unit valid
+    years are excluded and counted). Collapsing each series to one slope removes
+    within-unit serial correlation from the inference (aggregation approach);
+    the lag-1 autocorrelation of the residuals of the mean-difference series is
+    reported.
+ 3. Primary test — slope equivalence (TOST): difference between the Activity
+    Area mean slope and the matching-weighted Reference Area mean slope, with
+    cluster-robust SEs on spatial blocks, against the pre-registered margin.
+ 4. Placebo test: pseudo start date in the middle of the window; difference-in-
+    differences of the (post − pre) change, two-sided test + TOST.
+ 5. Effect size: standardised slope difference (Cohen's d with weighted SDs).
+ 6. NO pair trimming. The twin_tested_pixels output is the full matched set,
+    flagged with the test result; Step 04 refuses to lock when the test fails.
 """
 
 import warnings
 warnings.filterwarnings("ignore")
 
 import json
+import os
+import sys
 import time
 from pathlib import Path
 from datetime import datetime, timezone
@@ -35,383 +58,281 @@ def _is_notebook():
     try:
         from IPython import get_ipython
         shell = get_ipython()
-        return shell is not None and shell.__class__.__name__ in ("ZMQInteractiveShell","Shell")
+        return shell is not None and shell.__class__.__name__ in ("ZMQInteractiveShell", "Shell")
     except ImportError:
         return False
+
 
 if not _is_notebook():
     matplotlib.use("Agg")
 
+try:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    _HERE = os.getcwd()
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import starr_preregistration as prereg  # noqa: E402
+
 
 # ================================================================
-# PARAMETERS
+# PARAMETERS (non-methodological; the test itself is in the spec)
 # ================================================================
 
-PVALUE_THRESHOLD      = 0.05
-PAIR_SLOPE_DIFF_MAX   = 0.005
-MIN_SELECTED_FRACTION = 0.30
-MIN_SELECTED_PAIRS    = 30
-GRID_N_EXAMPLES       = 16
-GRID_SEED             = 42
-
-# Output subfolder for this step — EDITABLE FROM THE NOTEBOOK (s03.STEP_DIRNAME).
-# The OUTPUTS_DIRNAME/<RUN_ID> level is inherited from the Step 01/02 path.
+GRID_N_EXAMPLES = 16
+GRID_SEED = 42
 STEP_DIRNAME = "03_twin_test"
 
 
 # ================================================================
-# IO FUNCTIONS
+# IO
 # ================================================================
 
 def load_df(path):
     p = Path(path)
-    if not p.exists(): raise FileNotFoundError(f"File not found: {p}")
-    return pd.read_parquet(p) if p.suffix.lower()==".parquet" else pd.read_csv(p)
+    if not p.exists():
+        raise FileNotFoundError(f"File not found: {p}")
+    return pd.read_parquet(p) if p.suffix.lower() == ".parquet" else pd.read_csv(p)
+
 
 def find_file(base_dirs, stem):
     for base in base_dirs:
-        base = Path(base)
-        for ext in ["parquet","csv"]:
-            p = base/f"{stem}.{ext}"
-            if p.exists(): print(f"    Found: {p.name}"); return p
+        for ext in ["parquet", "csv"]:
+            p = Path(base) / f"{stem}.{ext}"
+            if p.exists():
+                print(f"    Found: {p.name}")
+                return p
     raise FileNotFoundError(f"'{stem}' not found in {base_dirs}")
 
-def detect_ndvi_year_cols(columns):
+
+def detect_year_cols(columns, prefix="NDVI_"):
     import re
-    return sorted([c for c in columns if re.match(r"^NDVI_\d{4}$",str(c))])
+    pat = re.compile(r"^" + re.escape(prefix) + r"(\d{4})$")
+    return sorted([c for c in columns if pat.match(str(c))], key=lambda c: int(str(c)[len(prefix):]))
 
-def years_from_cols(ndvi_year_cols):
-    return [int(str(c).split("_")[1]) for c in ndvi_year_cols]
+
+def years_from_cols(cols, prefix="NDVI_"):
+    return [int(str(c)[len(prefix):]) for c in cols]
+
+
+def _load_spec_for_run(base_dirs, spec=None):
+    if spec is not None:
+        return spec
+    for b in base_dirs:
+        for cand in [Path(b) / prereg.SPEC_FILENAME, Path(b).parent / "02_matching" / prereg.SPEC_FILENAME]:
+            if cand.exists():
+                with open(cand, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                s = doc.get("specification", doc)
+                s["_source"] = str(cand)
+                return s
+    return prereg.load_spec()
 
 
 # ================================================================
-# OLS — fully vectorized (PERF 1)
+# STATISTICS
 # ================================================================
 
-def _ols_vectorized(Y, years, min_valid):
-    """
-    Vectorized OLS: slope, p-value, valid_count for each row of Y.
-    No per-row Python loop. Handles per-row NaNs via masked sum.
-
-    Parameters
-    ----------
-    Y         : (n_pixels, n_years) array-like
-    years     : (n_years,)
-    min_valid : int
-
-    Returns (slopes, pvalues, valid_cnt) — each an ndarray (n_pixels,)
-    """
+def ols_slopes(Y, years, min_valid):
+    """Vectorised per-row OLS slope and residuals with per-row NaN masks."""
     years = np.asarray(years, dtype=np.float64)
-    Y     = np.asarray(Y,     dtype=np.float64)
-    n_px, n_yrs = Y.shape
-
-    finite    = np.isfinite(Y)              # (n_px, n_yrs)
-    valid_cnt = finite.sum(axis=1)          # (n_px,)
-    ok_px     = valid_cnt >= int(min_valid)
-
-    # Zero out invalid positions for safe vectorized sums
-    Y_s  = np.where(finite, Y,                  0.0)
-    yr_s = np.where(finite, years[np.newaxis,:], 0.0)
-
-    ni      = valid_cnt.astype(np.float64)
-    ni_safe = np.where(ok_px, ni, 1.0)
-
-    y_mean = Y_s.sum(axis=1) / ni_safe
-    x_mean = yr_s.sum(axis=1) / ni_safe
-
-    xc = np.where(finite, years[np.newaxis,:] - x_mean[:,np.newaxis], 0.0)
-    yc = np.where(finite, Y               - y_mean[:,np.newaxis], 0.0)
-
-    ssx  = (xc*xc).sum(axis=1)
-    scov = (xc*yc).sum(axis=1)
-
-    ssx_safe = np.where(ssx > 1e-12, ssx, 1.0)
-    valid_ok  = ok_px & (ssx > 1e-12)
-    slopes    = np.where(valid_ok, scov / ssx_safe, np.nan)
-    icepts    = np.where(valid_ok, y_mean - slopes*x_mean, np.nan)
-
-    y_hat = slopes[:,np.newaxis]*years[np.newaxis,:] + icepts[:,np.newaxis]
-    resid = np.where(finite, Y - y_hat, 0.0)
-    sse   = (resid*resid).sum(axis=1)
-
-    dof    = np.maximum(valid_cnt - 2, 1).astype(np.float64)
-    se_sq  = np.where(valid_ok, sse / dof / ssx_safe, np.nan)
-    se     = np.sqrt(np.maximum(se_sq, 0.0))
-    t_stat = np.where(se > 1e-15, slopes/se, 0.0)
-
-    # scipy.stats.t.sf accepts arrays
-    pvalues = np.where(
-        valid_ok,
-        2.0 * stats.t.sf(np.abs(t_stat), df=np.maximum(valid_cnt-2, 1)),
-        np.nan
-    )
-
-    return slopes, pvalues, valid_cnt.astype(int)
+    Y = np.asarray(Y, dtype=np.float64)
+    finite = np.isfinite(Y)
+    n = finite.sum(axis=1)
+    ok = n >= int(min_valid)
+    ns = np.where(ok, n, 1).astype(np.float64)
+    xm = np.where(finite, years[None, :], 0.0).sum(1) / ns
+    ym = np.where(finite, Y, 0.0).sum(1) / ns
+    xc = np.where(finite, years[None, :] - xm[:, None], 0.0)
+    yc = np.where(finite, Y - ym[:, None], 0.0)
+    ssx = (xc * xc).sum(1)
+    valid = ok & (ssx > 1e-12)
+    slope = np.where(valid, (xc * yc).sum(1) / np.where(ssx > 1e-12, ssx, 1.0), np.nan)
+    return slope, n.astype(int), valid
 
 
-# ================================================================
-# LONG FORMAT — numpy reshape (PERF 2)
-# ================================================================
-
-def make_long_for_interaction(df, ndvi_year_cols):
-    """
-    Builds the long DataFrame [pair_id, year, group, ndvi].
-    group=1 project, group=0 reference.
-    No Python loop; no pd.concat; single DataFrame constructor from numpy.
-    """
-    if df.empty or not ndvi_year_cols:
-        return pd.DataFrame(columns=["pair_id","year","group","ndvi"])
-
-    years   = np.array([int(c.split("_")[1]) for c in ndvi_year_cols], dtype=np.float64)
-    n_pairs = len(df)
-    n_yrs   = len(years)
-
-    proj_cols = [f"proj_{c}" for c in ndvi_year_cols if f"proj_{c}" in df.columns]
-    ref_cols  = [f"ref_{c}"  for c in ndvi_year_cols if f"ref_{c}"  in df.columns]
-
-    proj_vals = df[proj_cols].to_numpy(dtype=np.float64).ravel() \
-                if proj_cols else np.full(n_pairs*n_yrs, np.nan)
-    ref_vals  = df[ref_cols].to_numpy(dtype=np.float64).ravel()  \
-                if ref_cols  else np.full(n_pairs*n_yrs, np.nan)
-
-    pair_ids  = np.repeat(df.index.to_numpy(), n_yrs)
-    years_rep = np.tile(years, n_pairs)
-    N = n_pairs * n_yrs
-
-    return pd.DataFrame({
-        "pair_id": np.concatenate([pair_ids,  pair_ids]),
-        "year":    np.concatenate([years_rep, years_rep]),
-        "group":   np.concatenate([np.ones(N), np.zeros(N)]),
-        "ndvi":    np.concatenate([proj_vals,  ref_vals]),
-    })
+def lag1_autocorrelation(series):
+    s = np.asarray(series, dtype=np.float64)
+    s = s[np.isfinite(s)]
+    if len(s) < 3:
+        return None
+    s = s - s.mean()
+    den = float(np.sum(s * s))
+    return float(np.sum(s[1:] * s[:-1]) / den) if den > 0 else None
 
 
-# ================================================================
-# INTERACTION TEST + PAIRED SLOPE
-# ================================================================
-
-def interaction_test_from_long(long_df):
-    """OLS y = b0 + b1*group + b2*year_c + b3*group*year_c."""
-    df = long_df[["ndvi","group","year"]].dropna().copy()
-    if len(df)<8 or df["group"].nunique()<2 or df["year"].nunique()<3:
-        return {"n_obs":int(len(df)),"interaction_beta":np.nan,
-                "interaction_pvalue":np.nan,"passed":False}
-    y  = df["ndvi"].astype(float).values
-    g  = df["group"].astype(float).values
-    yc = df["year"].astype(float).values; yc -= yc.mean()
-    X  = np.column_stack([np.ones(len(df)), g, yc, g*yc])
-    try:
-        beta  = np.linalg.lstsq(X, y, rcond=None)[0]
-        resid = y - X@beta
-        dof   = len(y) - X.shape[1]
-        if dof <= 0: raise ValueError("dof<=0")
-        s2  = float((resid@resid)/dof)
-        cov = s2 * np.linalg.inv(X.T@X)
-        se  = np.sqrt(np.maximum(np.diag(cov),1e-30))
-        t   = float(beta[3]/se[3])
-        p   = 2.0*float(stats.t.sf(abs(t),df=dof))
-        return {"n_obs":int(len(df)),"interaction_beta":float(beta[3]),
-                "interaction_t":t,"interaction_pvalue":p,"passed":bool(p>PVALUE_THRESHOLD)}
-    except Exception:
-        return {"n_obs":int(len(df)),"interaction_beta":np.nan,
-                "interaction_pvalue":np.nan,"passed":False}
+def mean_series(Y, w=None):
+    Y = np.asarray(Y, dtype=np.float64)
+    w = np.ones(len(Y)) if w is None else np.asarray(w, dtype=np.float64)
+    out = []
+    for j in range(Y.shape[1]):
+        col = Y[:, j]
+        m = np.isfinite(col)
+        out.append(float(np.sum(w[m] * col[m]) / np.sum(w[m])) if m.any() else np.nan)
+    return np.array(out)
 
 
-def paired_slope_test(df):
-    d = (df["proj_slope"]-df["ref_slope"]).replace([np.inf,-np.inf],np.nan).dropna().astype(float)
-    if len(d)<3:
-        return {"n_pairs":int(len(d)),"mean_slope_diff":np.nan,"pvalue":np.nan,"passed":False}
-    t, p = stats.ttest_1samp(d.values, popmean=0.0, nan_policy="omit")
-    return {"n_pairs":int(len(d)),"mean_slope_diff":float(d.mean()),
-            "median_abs_slope_diff":float(np.median(np.abs(d.values))),
-            "pvalue":float(p),
-            "passed":bool(p>PVALUE_THRESHOLD and abs(float(d.mean()))<=PAIR_SLOPE_DIFF_MAX)}
+def run_pretrend_tests(act_df, ref_units, cols, years, spec):
+    """act_df: Activity Area pixels (lon, lat, cols).
+    ref_units: unique reference pixels (ref_lon, ref_lat, cols, weight)."""
+    cfg = spec["pre_trend"]
+    alpha = float(cfg["alpha"])
+    blk = float(cfg["cluster_block_m"])
+    min_obs = int(cfg["min_valid_obs_per_unit"])
 
+    YA = act_df[cols].to_numpy(dtype=np.float64)
+    YR = ref_units[cols].to_numpy(dtype=np.float64)
+    wR = ref_units["weight"].to_numpy(dtype=np.float64)
+    sA, nA, vA = ols_slopes(YA, years, min_obs)
+    sR, nR, vR = ols_slopes(YR, years, min_obs)
+    bA = prereg.lonlat_block_ids(act_df["lon"], act_df["lat"], blk)
+    bR = prereg.lonlat_block_ids(ref_units["ref_lon"], ref_units["ref_lat"], blk)
 
-# ================================================================
-# DATA PREPARATION
-# ================================================================
+    res = {"years": [int(y) for y in years], "n_years": int(len(years)),
+           "min_valid_obs_per_unit": min_obs,
+           "activity_units_total": int(len(YA)), "activity_units_valid": int(vA.sum()),
+           "reference_units_total": int(len(YR)), "reference_units_valid": int(vR.sum()),
+           "serial_correlation_treatment": cfg["serial_correlation"]}
 
-def attach_project_ndvi(matched_df, proj_df, ndvi_year_cols):
-    out = matched_df.copy()
-    for c in ndvi_year_cols:
-        if c in out.columns and f"ref_{c}" not in out.columns:
-            out = out.rename(columns={c:f"ref_{c}"})
-    join_cols = ["lon","lat"]+[c for c in ndvi_year_cols if c in proj_df.columns]
-    pndvi = proj_df[join_cols].rename(columns={"lon":"proj_lon","lat":"proj_lat"})
-    pndvi = pndvi.rename(columns={c:f"proj_{c}" for c in ndvi_year_cols if c in pndvi.columns})
-    out["_plon_key"]   = out["proj_lon"].round(7)
-    out["_plat_key"]   = out["proj_lat"].round(7)
-    pndvi["_plon_key"] = pndvi["proj_lon"].round(7)
-    pndvi["_plat_key"] = pndvi["proj_lat"].round(7)
-    pndvi = pndvi.drop(columns=["proj_lon","proj_lat"],errors="ignore")
-    out   = out.merge(pndvi, on=["_plon_key","_plat_key"], how="left")
-    return out.drop(columns=["_plon_key","_plat_key"],errors="ignore")
+    # Slope equivalence (primary by default)
+    d = prereg.two_group_difference(np.where(vA, sA, np.nan), np.where(vR, sR, np.nan), wR, bA, bR)
+    slope_tost = prereg.tost(d["diff"] if d["diff"] is not None else np.nan,
+                             d["se"] if d["se"] is not None else np.nan,
+                             float(cfg["slope_margin_per_year"]), d["df"], alpha)
+    two_sided_p = None
+    if d["diff"] is not None and d["se"] and d["df"] > 0:
+        two_sided_p = float(2 * stats.t.sf(abs(d["diff"] / d["se"]), d["df"]))
+    _, va, _ = prereg.weighted_mean_var(sA[vA])
+    _, vr, _ = prereg.weighted_mean_var(sR[vR], wR[vR])
+    pooled = float(np.sqrt((va + vr) / 2.0)) if np.isfinite(va) and np.isfinite(vr) else np.nan
+    cohen_d = (d["diff"] / pooled) if (d["diff"] is not None and pooled and pooled > 0) else None
+    res["slope_equivalence"] = {**d, "tost": slope_tost, "two_sided_p_difference": two_sided_p,
+                                "effect_size_cohens_d": cohen_d,
+                                "margin_per_year": float(cfg["slope_margin_per_year"]),
+                                "passed": bool(slope_tost["equivalent"])}
 
+    # Placebo DiD at mid-window
+    k = len(years) // 2
+    pre_c, post_c = list(range(0, k)), list(range(k, len(years)))
+    placebo = {"pseudo_start_year": int(years[k]) if len(years) > 1 else None}
+    if len(pre_c) >= 1 and len(post_c) >= 1:
+        def _chg(Y):
+            pre = np.nanmean(Y[:, pre_c], axis=1)
+            post = np.nanmean(Y[:, post_c], axis=1)
+            return post - pre
+        cA = np.where(vA, _chg(YA), np.nan)
+        cR = np.where(vR, _chg(YR), np.nan)
+        pdiff = prereg.two_group_difference(cA, cR, wR, bA, bR)
+        ptost = prereg.tost(pdiff["diff"] if pdiff["diff"] is not None else np.nan,
+                            pdiff["se"] if pdiff["se"] is not None else np.nan,
+                            float(cfg["placebo_margin"]), pdiff["df"], alpha)
+        p2 = None
+        if pdiff["diff"] is not None and pdiff["se"] and pdiff["df"] > 0:
+            p2 = float(2 * stats.t.sf(abs(pdiff["diff"] / pdiff["se"]), pdiff["df"]))
+        placebo.update({**pdiff, "tost": ptost, "two_sided_p_placebo_effect": p2,
+                        "margin": float(cfg["placebo_margin"]),
+                        "passed": bool(ptost["equivalent"])})
+    else:
+        placebo.update({"passed": False, "status": "window_too_short"})
+    res["placebo"] = placebo
 
-def compute_pair_slopes(df, ndvi_year_cols, year_list, min_valid):
-    ref_cols  = [f"ref_{c}"  for c in ndvi_year_cols]
-    proj_cols = [f"proj_{c}" for c in ndvi_year_cols]
-    missing   = [c for c in ref_cols+proj_cols if c not in df.columns]
-    if missing: raise ValueError(f"Missing NDVI columns: {missing}")
+    # Serial correlation diagnostic on the mean-difference series
+    mA = mean_series(YA[vA])
+    mR = mean_series(YR[vR], wR[vR])
+    gap = mA - mR
+    if np.isfinite(gap).sum() >= 3:
+        x = np.asarray(years, dtype=float)
+        mm = np.isfinite(gap)
+        b = np.polyfit(x[mm], gap[mm], 1)
+        resid = gap[mm] - np.polyval(b, x[mm])
+        res["mean_gap_series"] = {"years": [int(y) for y in years], "gap": [float(g) for g in gap],
+                                  "gap_trend_per_year": float(b[0]),
+                                  "residual_lag1_autocorrelation": lag1_autocorrelation(resid)}
 
-    refY  = df[ref_cols].to_numpy(dtype=np.float64)
-    projY = df[proj_cols].to_numpy(dtype=np.float64)
+    # Minimum-observation rules
+    min_units = int(cfg["min_units_per_group"])
+    obs_ok = (len(years) >= int(cfg["min_years"]) and int(vA.sum()) >= min_units
+              and int(vR.sum()) >= min_units
+              and d["clusters_activity"] >= 2 and d["clusters_reference"] >= 2)
+    res["minimum_observations_met"] = bool(obs_ok)
 
-    ref_slope, ref_p, ref_n   = _ols_vectorized(refY,  year_list, min_valid)
-    proj_slope, proj_p, proj_n = _ols_vectorized(projY, year_list, min_valid)
-
-    out = df.copy()
-    out["ref_slope"]          = ref_slope
-    out["ref_pvalue_slope0"]  = ref_p
-    out["ref_valid_n"]        = ref_n
-    out["proj_slope"]         = proj_slope
-    out["proj_pvalue_slope0"] = proj_p
-    out["proj_valid_n"]       = proj_n
-    out["slope_diff"]         = np.abs(proj_slope - ref_slope)
-    out["slope_diff_signed"]  = proj_slope - ref_slope
-    out["pair_slope_ok"]      = out["slope_diff"].le(PAIR_SLOPE_DIFF_MAX)
-    out["ols_valid"]          = pd.notna(out["proj_slope"]) & pd.notna(out["ref_slope"])
-    return out
-
-
-# ================================================================
-# PAIR SELECTION — long_df built only once (PERF 3)
-# ================================================================
-
-def select_pairs_with_parallel_trend(result_df, ndvi_year_cols):
-    """
-    Starts from the fixed pair slope-difference threshold; if the aggregate test
-    fails, it iteratively reduces the pairs sorted by |slope_diff|.
-
-    PERF 3: valid_long_df built only once; np.isin used to filter within the loop.
-    """
-    min_n = max(MIN_SELECTED_PAIRS, int(len(result_df)*MIN_SELECTED_FRACTION))
-    base  = result_df[result_df["ols_valid"] & result_df["pair_slope_ok"]].copy()
-    if len(base) < min_n:
-        base = result_df[result_df["ols_valid"]].copy()
-
-    def _eval(sub_df, sub_long):
-        it = interaction_test_from_long(sub_long)
-        pt = paired_slope_test(sub_df)
-        return it, pt, bool(it.get("passed",False) and pt.get("passed",False))
-
-    base_long = make_long_for_interaction(base, ndvi_year_cols)
-    it, pt, passed = _eval(base, base_long)
-    if passed:
-        base["twin_pass"] = True
-        return base, {"selection_mode":"fixed_pair_slope_threshold",
-                      "selected_fraction":float(len(base)/max(1,len(result_df))),
-                      "interaction":it,"paired_slope":pt}
-
-    # Sort the valid ones once; build long_df once — PERF 3
-    valid               = result_df[result_df["ols_valid"]].copy().sort_values("slope_diff")
-    valid_long_full     = make_long_for_interaction(valid, ndvi_year_cols)  # built only once
-    valid_pair_ids      = valid.index.to_numpy()
-    valid_long_pair_arr = valid_long_full["pair_id"].to_numpy()
-
-    best = None
-    for frac in [0.95,0.90,0.85,0.80,0.75,0.70,0.65,0.60,0.55,0.50,0.45,0.40,0.35,0.30]:
-        n = max(min_n, int(len(valid)*frac))
-        if n > len(valid): continue
-        sub_ids  = valid_pair_ids[:n]
-        mask_long = np.isin(valid_long_pair_arr, sub_ids)   # fast filter
-        sub_long  = valid_long_full.iloc[mask_long]
-        sub       = valid.iloc[:n]
-        it, pt, passed = _eval(sub, sub_long)
-        score = (0 if passed else 1,
-                 abs(pt.get("mean_slope_diff",np.inf)),
-                 -(it.get("interaction_pvalue",0) or 0))
-        if best is None or score < best[0]:
-            best = (score, sub, it, pt, frac, passed)
-        if passed:
-            sub = sub.copy(); sub["twin_pass"] = True
-            return sub, {"selection_mode":"iterative_smallest_slope_diff",
-                         "selected_fraction":float(frac),"interaction":it,"paired_slope":pt}
-
-    if best is None:
-        out = base.copy(); out["twin_pass"] = False
-        return out, {"selection_mode":"failed_no_valid_candidate",
-                     "selected_fraction":float(len(out)/max(1,len(result_df))),
-                     "interaction":it,"paired_slope":pt}
-
-    _, sub, it, pt, frac, passed = best
-    sub = sub.copy(); sub["twin_pass"] = bool(passed)
-    return sub, {"selection_mode":"best_available_failed_or_marginal",
-                 "selected_fraction":float(frac),"interaction":it,"paired_slope":pt}
+    primary = cfg["primary_test"]
+    if primary == "slope_equivalence_TOST":
+        passed = res["slope_equivalence"]["passed"]
+    elif primary == "placebo_TOST":
+        passed = res["placebo"]["passed"]
+    else:
+        passed = res["slope_equivalence"]["passed"] and res["placebo"]["passed"]
+    res["primary_test"] = primary
+    res["passed"] = bool(passed and obs_ok)
+    return res, sA, sR, vA, vR
 
 
 # ================================================================
 # PLOTS
 # ================================================================
 
-def plot_parallel_trends(result_df, passed_df, ndvi_year_cols, out_dir=None):
-    years = years_from_cols(ndvi_year_cols)
-    rows = []
-    for label, df in [("all_matched",result_df),("selected",passed_df)]:
-        for c, y in zip(ndvi_year_cols, years):
-            pc = f"proj_{c}"; rc = f"ref_{c}"
-            rows.append({"set":label,"group":"Project","year":y,
-                          "mean_ndvi":df[pc].astype(float).mean(),
-                          "se":df[pc].astype(float).std()/np.sqrt(max(1,df[pc].notna().sum()))})
-            rows.append({"set":label,"group":"Reference","year":y,
-                          "mean_ndvi":df[rc].astype(float).mean(),
-                          "se":df[rc].astype(float).std()/np.sqrt(max(1,df[rc].notna().sum()))})
-    summary = pd.DataFrame(rows)
-    fig, ax = plt.subplots(figsize=(9,5))
-    for label, ls, alpha in [("all_matched","--",0.45),("selected","-",0.95)]:
-        for group, marker in [("Project","o"),("Reference","s")]:
-            d = summary[(summary["set"]==label)&(summary["group"]==group)]
-            ax.errorbar(d["year"],d["mean_ndvi"],yerr=d["se"],marker=marker,
-                        linestyle=ls,alpha=alpha,label=f"{group} - {label}")
-    ax.set_xlabel("Year"); ax.set_ylabel("Mean NDVI")
-    ax.set_title("Parallel trend: mean NDVI Project vs Reference")
+def plot_parallel_trends(act_df, ref_units, cols, years, out_dir=None):
+    YA = act_df[cols].to_numpy(dtype=np.float64)
+    YR = ref_units[cols].to_numpy(dtype=np.float64)
+    wR = ref_units["weight"].to_numpy(dtype=np.float64)
+    mA, mR = mean_series(YA), mean_series(YR, wR)
+    rows = [{"group": "Activity Area", "year": y, "mean": a} for y, a in zip(years, mA)] + \
+           [{"group": "Reference Area (weighted)", "year": y, "mean": r} for y, r in zip(years, mR)]
+    table = pd.DataFrame(rows)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.plot(years, mA, "o-", label="Activity Area")
+    ax.plot(years, mR, "s--", label="Reference Area (matching-weighted)")
+    ax.set_xlabel("Year"); ax.set_ylabel("Mean pre-activity value")
+    ax.set_title("Pre-activity trends (support for the statistical test, not a substitute)")
     ax.grid(alpha=0.3); ax.legend(fontsize=8); plt.tight_layout()
     if out_dir:
-        fig.savefig(Path(out_dir)/"parallel_trends_mean_ndvi.png",dpi=150,bbox_inches="tight")
-        summary.to_csv(Path(out_dir)/"parallel_trends_mean_ndvi_table.csv",index=False)
-    return fig, summary
+        fig.savefig(Path(out_dir) / "parallel_trends_mean_ndvi.png", dpi=150, bbox_inches="tight")
+        table.to_csv(Path(out_dir) / "parallel_trends_mean_ndvi_table.csv", index=False)
+    return fig, table
 
 
-def plot_paired_slope_scatter(result_df, passed_df, out_dir=None):
-    fig, ax = plt.subplots(figsize=(6,6))
-    failed = result_df.loc[(~result_df.get("twin_pass",pd.Series(False,index=result_df.index)).astype(bool))
-                            & result_df["ols_valid"]]
-    ax.scatter(failed["proj_slope"],failed["ref_slope"],s=8,alpha=0.25,label=f"Excluded ({len(failed):,})")
-    ax.scatter(passed_df["proj_slope"],passed_df["ref_slope"],s=10,alpha=0.65,label=f"Selected — passed parallel test ({len(passed_df):,})")
-    vals = pd.concat([result_df["proj_slope"],result_df["ref_slope"]]).dropna()
-    lim  = max(float(vals.abs().quantile(0.99)*1.1) if len(vals) else 0, PAIR_SLOPE_DIFF_MAX*2)
-    ax.plot([-lim,lim],[-lim,lim],"k--",lw=0.8,alpha=0.5,label="1:1 parallel")
-    ax.set_xlim(-lim,lim); ax.set_ylim(-lim,lim)
-    ax.set_xlabel("Project NDVI slope"); ax.set_ylabel("Reference NDVI slope")
-    ax.set_title("Paired slope comparison"); ax.grid(alpha=0.3); ax.legend(fontsize=8)
-    plt.tight_layout()
-    if out_dir: fig.savefig(Path(out_dir)/"paired_slope_scatter.png",dpi=150,bbox_inches="tight")
+def plot_slope_distributions(sA, sR, wR, vA, vR, margin, out_dir=None):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    a, r, w = sA[vA], sR[vR], wR[vR]
+    allv = np.concatenate([a, r]) if len(a) and len(r) else np.array([0.0, 1.0])
+    lo, hi = np.nanpercentile(allv, 1), np.nanpercentile(allv, 99)
+    bins = np.linspace(lo, hi if hi > lo else lo + 1e-6, 60)
+    ax.hist(a, bins=bins, density=True, alpha=0.5, label=f"Activity Area (n={len(a):,})")
+    ax.hist(r, bins=bins, weights=w, density=True, alpha=0.5, label=f"Reference Area weighted (n={len(r):,})")
+    ax.axvline(np.nanmean(a), ls="--", color="C0")
+    ax.axvline(np.sum(w * r) / np.sum(w) if len(r) else np.nan, ls="--", color="C1")
+    ax.set_xlabel("Unit-level pre-activity slope (per year)")
+    ax.set_ylabel("Density")
+    ax.set_title(f"Pre-activity slopes (equivalence margin ±{margin}/yr on the difference of means)")
+    ax.grid(alpha=0.3); ax.legend(fontsize=8); plt.tight_layout()
+    if out_dir:
+        fig.savefig(Path(out_dir) / "paired_slope_scatter.png", dpi=150, bbox_inches="tight")
     return fig
 
 
-def plot_example_grid(passed_df, ndvi_year_cols, out_dir=None, n=None):
-    n = min(n or GRID_N_EXAMPLES, len(passed_df))
-    if n == 0: return None
-    rng    = np.random.default_rng(GRID_SEED)
-    sample = passed_df.iloc[rng.choice(len(passed_df),size=n,replace=False)].reset_index(drop=True)
-    years  = years_from_cols(ndvi_year_cols)
-    side   = int(np.ceil(np.sqrt(n)))
-    fig, axes = plt.subplots(side,side,figsize=(side*3.2,side*2.6))
+def plot_example_grid(pairs_df, cols, years, out_dir=None, n=None):
+    n = min(n or GRID_N_EXAMPLES, len(pairs_df))
+    if n == 0:
+        return None
+    rng = np.random.default_rng(GRID_SEED)
+    sample = pairs_df.iloc[rng.choice(len(pairs_df), size=n, replace=False)].reset_index(drop=True)
+    side = int(np.ceil(np.sqrt(n)))
+    fig, axes = plt.subplots(side, side, figsize=(side * 3.2, side * 2.6))
     axes = np.array(axes).reshape(-1)
     for i, row in sample.iterrows():
         ax = axes[i]
-        p = [row.get(f"proj_{c}",np.nan) for c in ndvi_year_cols]
-        r = [row.get(f"ref_{c}", np.nan) for c in ndvi_year_cols]
-        ax.plot(years,p,"o-",lw=1,markersize=4,label="Project")
-        ax.plot(years,r,"s--",lw=1,markersize=4,label="Reference")
-        ax.set_title(f"|Δslope|={row.get('slope_diff',np.nan):.4f}",fontsize=7)
+        ax.plot(years, [row.get(f"proj_{c}", np.nan) for c in cols], "o-", lw=1, markersize=4, label="Activity")
+        ax.plot(years, [row.get(f"ref_{c}", np.nan) for c in cols], "s--", lw=1, markersize=4, label="Reference")
         ax.tick_params(labelsize=6); ax.grid(alpha=0.2)
-        if i==0: ax.legend(fontsize=6)
-    for j in range(len(sample),len(axes)): axes[j].axis("off")
-    fig.suptitle("Parallel-selected pairs: Project vs Reference NDVI", fontsize=10)
-    plt.tight_layout(rect=[0,0,1,0.97])
-    if out_dir: fig.savefig(Path(out_dir)/"twin_test_examples_grid.png",dpi=150,bbox_inches="tight")
+        if i == 0:
+            ax.legend(fontsize=6)
+    for j in range(len(sample), len(axes)):
+        axes[j].axis("off")
+    fig.suptitle("Random matched pairs: pre-activity series", fontsize=10)
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    if out_dir:
+        fig.savefig(Path(out_dir) / "twin_test_examples_grid.png", dpi=150, bbox_inches="tight")
     return fig
 
 
@@ -420,125 +341,160 @@ def plot_example_grid(passed_df, ndvi_year_cols, out_dir=None, n=None):
 # ================================================================
 
 def run_twin_test(base_dirs=None, output_dir=None, matched_df=None,
-                   proj_df=None, meta=None, verbose=True):
-    if base_dirs is None: raise RuntimeError("base_dirs not provided.")
+                  proj_df=None, meta=None, verbose=True, spec=None):
+    if base_dirs is None:
+        raise RuntimeError("base_dirs not provided.")
     base_dirs = [Path(b) for b in base_dirs]
-    out_dir   = Path(output_dir) if output_dir else base_dirs[0].parent / STEP_DIRNAME
+    out_dir = Path(output_dir) if output_dir else base_dirs[0].parent / STEP_DIRNAME
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    match_summary = {}
+    for cand in [base_dirs[0] / "matching_summary.json"]:
+        if cand.exists():
+            match_summary = json.load(open(cand, encoding="utf-8"))
     if meta is None:
-        for cand in [base_dirs[0]/"matching_summary.json",
-                     base_dirs[0].parent/"01_extract"/"extraction_report.json"]:
-            if cand.exists(): meta = json.load(open(cand,encoding="utf-8")); break
+        for cand in [base_dirs[0] / "matching_summary.json",
+                     base_dirs[0].parent / "01_extract" / "extraction_report.json"]:
+            if cand.exists():
+                meta = json.load(open(cand, encoding="utf-8"))
+                break
     meta = meta or {}
+    spec = _load_spec_for_run(base_dirs, spec)
+    cfg = spec["pre_trend"]
+    prefix = cfg["variable_prefix"]
 
     if matched_df is None:
-        matched_df = load_df(find_file(base_dirs,"reference_area_pixels"))
+        matched_df = load_df(find_file(base_dirs, "reference_area_pixels"))
     if proj_df is None:
-        for cand in ["project_pixels_raw.parquet","project_pixels_raw.csv"]:
-            p = base_dirs[0].parent/"01_extract"/cand
-            if p.exists(): proj_df = load_df(p); break
+        for cand in ["project_pixels_raw.parquet", "project_pixels_raw.csv"]:
+            p = base_dirs[0].parent / "01_extract" / cand
+            if p.exists():
+                proj_df = load_df(p)
+                break
+    if proj_df is None:
+        raise RuntimeError("Activity Area pixels (project_pixels_raw) not found.")
 
-    ndvi_year_cols = meta.get("ndvi_year_cols") or detect_ndvi_year_cols(proj_df.columns)
-    year_list      = meta.get("year_list")      or years_from_cols(ndvi_year_cols)
-    min_valid      = max(3, int(np.ceil(len(year_list)*0.60)))
+    t0 = meta.get("t0_year") or match_summary.get("t0_year")
+    cols = detect_year_cols(proj_df.columns, prefix)
+    if t0:
+        cols = [c for c in cols if int(c[len(prefix):]) < int(t0)]
+    cols = [c for c in cols if c in matched_df.columns]
+    years = years_from_cols(cols, prefix)
 
     if verbose:
-        print(f"\n{'='*60}")
-        print(f"STEP 03 | p={PVALUE_THRESHOLD} | slope_tol={PAIR_SLOPE_DIFF_MAX} | "
-              f"min_valid={min_valid}/{len(year_list)}")
-        print(f"Output: {out_dir}\n{'='*60}")
+        print(f"\n{'=' * 60}")
+        print(f"STEP 03 — Pre-trend test | variable={prefix}* | years={years} | "
+              f"primary={cfg['primary_test']}")
+        print(f"Output: {out_dir}\n{'=' * 60}")
 
-    print("\n[1] Attach project NDVI")
-    result = attach_project_ndvi(matched_df, proj_df, ndvi_year_cols)
+    if len(years) < int(cfg["min_years"]):
+        raise RuntimeError(
+            f"STEP 03 blocked: {len(years)} pre-activity years of '{prefix}*' available, "
+            f"STARR §7.3.4.9 requires at least {cfg['min_years']} years before the start date.")
 
-    print("[2] Pair slopes (vectorized OLS)")
-    t0 = time.time()
-    result = compute_pair_slopes(result, ndvi_year_cols, year_list, min_valid)
-    print(f"    Valid OLS: {int(result['ols_valid'].sum()):,}/{len(result):,} ({time.time()-t0:.1f}s)")
+    print("[1] Activity Area and weighted reference units")
+    act = proj_df.dropna(subset=["lon", "lat"]).reset_index(drop=True)
+    w_col = "match_weight" if "match_weight" in matched_df.columns else None
+    mdf = matched_df.copy()
+    if w_col is None:
+        mdf["match_weight"] = 1.0
+        print("    WARN: no match_weight column (legacy Step 02 output) → weight 1 per pair")
+    key = "donor_idx" if "donor_idx" in mdf.columns else None
+    if key is None:
+        mdf["_ref_key"] = mdf["ref_lon"].round(7).astype(str) + "_" + mdf["ref_lat"].round(7).astype(str)
+        key = "_ref_key"
+    agg = {c: "first" for c in cols + ["ref_lon", "ref_lat"]}
+    agg["match_weight"] = "sum"
+    ref_units = mdf.groupby(key, sort=False).agg(agg).rename(columns={"match_weight": "weight"}).reset_index()
+    print(f"    Activity units: {len(act):,} | reference units: {len(ref_units):,}")
 
-    print("[3] Aggregate tests")
-    all_valid       = result[result["ols_valid"]]
-    all_long        = make_long_for_interaction(all_valid, ndvi_year_cols)
-    all_interaction = interaction_test_from_long(all_long)
-    all_paired      = paired_slope_test(all_valid)
-    print(f"    All interaction p={all_interaction.get('interaction_pvalue')} "
-          f"slope_p={all_paired.get('pvalue')}")
+    print("[2] Unit slopes, slope-equivalence TOST, placebo")
+    t_start = time.time()
+    tests, sA, sR, vA, vR = run_pretrend_tests(act, ref_units, cols, years, spec)
+    se = tests["slope_equivalence"]
+    pl = tests["placebo"]
+    print(f"    Slope diff = {se.get('diff')} /yr | margin ±{se['margin_per_year']} | "
+          f"p_TOST={se['tost'].get('p_tost')} | d={se.get('effect_size_cohens_d')} → "
+          f"{'PASS' if se['passed'] else 'FAIL'}")
+    print(f"    Placebo DiD = {pl.get('diff')} | p_TOST={(pl.get('tost') or {}).get('p_tost')} → "
+          f"{'PASS' if pl.get('passed') else 'FAIL'}  ({time.time() - t_start:.1f}s)")
+    passed = bool(tests["passed"]) and bool(match_summary.get("matching_valid", True))
 
-    passed, selection_report = select_pairs_with_parallel_trend(result, ndvi_year_cols)
-    sel_it = selection_report["interaction"]
-    sel_pt = selection_report["paired_slope"]
-    aggregate_passed = bool(sel_it.get("passed",False) and sel_pt.get("passed",False))
+    print("[3] Outputs (no pair trimming)")
+    result = mdf.copy()
+    pcols = [c for c in cols if c in act.columns]
+    pndvi = act[["lon", "lat"] + pcols].copy()
+    pndvi.columns = ["proj_lon", "proj_lat"] + [f"proj_{c}" for c in pcols]
+    for c in cols:
+        if c in result.columns and f"ref_{c}" not in result.columns:
+            result[f"ref_{c}"] = result[c]
+    # proj_idx indexes Step 02's filtered table, so join on coordinates.
+    result = result.drop(columns=[f"proj_{c}" for c in pcols if f"proj_{c}" in result.columns])
+    result["_k1"] = result["proj_lon"].round(7); result["_k2"] = result["proj_lat"].round(7)
+    pndvi["_k1"] = pndvi["proj_lon"].round(7); pndvi["_k2"] = pndvi["proj_lat"].round(7)
+    pndvi = pndvi.drop_duplicates(subset=["_k1", "_k2"])
+    result = result.merge(pndvi.drop(columns=["proj_lon", "proj_lat"]), on=["_k1", "_k2"], how="left")
+    result = result.drop(columns=["_k1", "_k2"])
+    result["twin_pass"] = passed
 
-    result["twin_pass"] = result.index.isin(passed.index)
-    passed = result[result["twin_pass"]].copy().reset_index(drop=True)
+    fig_trend, trend_table = plot_parallel_trends(act, ref_units, cols, years, out_dir)
+    fig_slope = plot_slope_distributions(sA, sR, ref_units["weight"].to_numpy(), vA, vR,
+                                         cfg["slope_margin_per_year"], out_dir)
+    fig_grid = plot_example_grid(result, cols, years, out_dir)
 
-    # B4 fix: explicit compliance flag. If the aggregate test does NOT pass,
-    # the "selected" pixels are only best-available and should NOT
-    # feed the baseline without an explicit decision by the PM.
-    selection_mode = selection_report["selection_mode"]
-    twin_test_compliant = bool(aggregate_passed) and selection_mode in (
-        "fixed_pair_slope_threshold", "iterative_smallest_slope_diff"
-    )
-    proceed_recommended = twin_test_compliant
+    result.to_parquet(out_dir / "twin_test_all_pairs.parquet", index=False)
+    result.to_csv(out_dir / "twin_test_all_pairs.csv", index=False)
+    result.to_parquet(out_dir / "twin_tested_pixels.parquet", index=False)
+    result.to_csv(out_dir / "twin_tested_pixels.csv", index=False)
 
-    print(f"    Mode={selection_mode} | "
-          f"selected={len(passed):,}/{len(result):,} | passed={aggregate_passed}")
-    if not twin_test_compliant:
-        print("    " + "!" * 56)
-        print("    WARNING: the parallel-trend test did NOT pass.")
-        print("    The selected pixels are 'best available' and non-compliant.")
-        print("    Step 04 will stop: only compliant pixels must be used.")
-        print("    Review Step 02/03 and document in the PDD.")
-        print("    " + "!" * 56)
-
-    print("[4] Plots + export")
-    fig_trend, trend_table = plot_parallel_trends(result, passed, ndvi_year_cols, out_dir)
-    fig_slope = plot_paired_slope_scatter(result, passed, out_dir)
-    fig_grid  = plot_example_grid(passed, ndvi_year_cols, out_dir)
-
-    result.to_parquet(out_dir/"twin_test_all_pairs.parquet",  index=False)
-    result.to_csv(    out_dir/"twin_test_all_pairs.csv",      index=False)
-    passed.to_parquet(out_dir/"twin_tested_pixels.parquet",   index=False)
-    passed.to_csv(    out_dir/"twin_tested_pixels.csv",       index=False)
-
+    variable_note = ("NDVI is used as a proxy of the woody-biomass trend; document why it tracks "
+                     "woody biomass in this landscape (A1.4.2) or use annual biomass bands."
+                     if prefix.upper().startswith(("NDVI", "EVI")) else
+                     f"Annual woody-biomass series '{prefix}*'.")
     report = {
-        "run_id":meta.get("run_id",""),
-        "timestamp_utc":datetime.now(timezone.utc).isoformat(),
-        "method":"Aggregate interaction test on NDVI parallel trend + paired slope test",
-        "pvalue_threshold":PVALUE_THRESHOLD,"pair_slope_diff_max":PAIR_SLOPE_DIFF_MAX,
-        "ndvi_year_cols":ndvi_year_cols,"year_list":year_list,"min_valid_years":int(min_valid),
-        "input_pairs":int(len(result)),"ols_valid_pairs":int(result["ols_valid"].sum()),
-        "selected_pairs":int(len(passed)),
-        "selected_fraction":float(len(passed)/max(1,len(result))),
-        "all_matched":{"interaction":all_interaction,"paired_slope":all_paired},
-        "selected":{"interaction":sel_it,"paired_slope":sel_pt},
-        "selection_mode":selection_report["selection_mode"],
-        "aggregate_twin_passed":aggregate_passed,
-        "twin_test_compliant":twin_test_compliant,
-        "proceed_recommended":proceed_recommended,
-        "compliance_note":(
-            "If twin_test_compliant=False the selected pixels are 'best available' "
-            "and did not pass the aggregate parallel-trend test. Step 04 rejects them: "
-            "only compliant pixels must be used, no override is allowed."
-        ),
-        "next_step":"04_STARR_reference_area_lock.py",
+        "run_id": meta.get("run_id", ""),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "methodology": prereg.METHODOLOGY_REF,
+        "method": "Pre-registered slope-equivalence TOST + placebo DiD on unit-level pre-activity series, cluster-robust SEs",
+        "specification_source": spec.get("_source"),
+        "specification_sha256": prereg.spec_hash(spec),
+        "pre_trend_spec": cfg,
+        "variable_prefix": prefix,
+        "variable_note": variable_note,
+        "ndvi_year_cols": cols,
+        "year_list": years,
+        "input_pairs": int(len(result)),
+        "selected_pairs": int(len(result)),
+        "selected_fraction": 1.0,
+        "selection_mode": "none_full_matched_set (pair trimming not permitted)",
+        "tests": tests,
+        "matching_valid_from_step02": match_summary.get("matching_valid"),
+        "aggregate_twin_passed": bool(tests["passed"]),
+        "twin_test_compliant": passed,
+        "proceed_recommended": passed,
+        "consequence_of_failure": spec.get("failed_match_consequence"),
+        "next_step": "04_STARR_reference_area_lock.py",
     }
-    with open(out_dir/"twin_test_report.json","w",encoding="utf-8") as f:
-        json.dump(report,f,indent=2)
+    with open(out_dir / "twin_test_report.json", "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, default=str)
 
     if verbose:
-        print(f"\n{'='*60}")
-        print(f"Parallel-selected pairs : {len(passed):,}/{len(result):,}")
-        print(f"Aggregate OK            : {aggregate_passed}")
-        print(f"Output                  : {out_dir}\n{'='*60}")
+        print(f"\n{'=' * 60}")
+        print(f"Pre-trend test passed   : {tests['passed']}")
+        print(f"Step 02 matching valid  : {match_summary.get('matching_valid')}")
+        print(f"Track 1 design compliant: {passed}")
+        if not passed:
+            print("  → Step 04 will refuse to lock. Revise the pre-registered design "
+                  "or declare Track 1 unsuitable (A1.3.5).")
+        print(f"Output                  : {out_dir}\n{'=' * 60}")
 
-    return result, passed, report, {"parallel_trends":fig_trend,"slope_scatter":fig_slope,
-                                     "examples":fig_grid}, out_dir
+    return result, result, report, {"parallel_trends": fig_trend, "slope_scatter": fig_slope,
+                                    "examples": fig_grid}, out_dir
 
 
 def main():
     run_twin_test()
+
 
 if __name__ == "__main__":
     main()

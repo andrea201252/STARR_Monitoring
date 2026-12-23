@@ -2,63 +2,57 @@
 """
 ============================================================
 GS STARR – Track 1 SEMDB | 05_STARR_baseline_confidence_interval_UNCBSL.py
-STEP 05 — Raster-based unadjusted baseline + CI90 / UNCBSL
+STEP 05 — Raster-based unadjusted baseline + UNC_BSL (STARR v1.0)
 ============================================================
 
-Purpose
--------
-This Step 05 no longer requires control_carbon_stock_change.csv/parquet.
+Methodology: GS4GG PAA M400-20 STARR v1.0 (23/12/2026): §7.3.4.11 (Eq. 1),
+§7.3.7 and Table 12 (Hybrid Phases), §7.5.2 and §7.7.4 (no avoided degradation),
+Eq. 3, Eq. 5 (UNC_BSL), §7.9.3 (Eq. 6), §11 (Eq. 21-22), Annex 1 A1.5 and
+Annex 10 STARR 36-37.
 
-It reads carbon stock or carbon change rasters for:
-  1. the locked donor/reference pixels, selected by Step 03 / Step 04;
-  2. the project/activity area pixels produced by Step 01;
+What this step computes
+-----------------------
+For each locked matched reference pixel j (Step 03/04) and each activity pixel:
 
-then it extracts the raster values at those pixel coordinates and computes:
+  ΔC_j = (C_j,t − C_j,prev) / Δt               A1.5.1 (previous → current monitoring date)
 
-  - the ΔC distribution of the donor/reference;
-  - the mean unadjusted baseline ΔC in tC/ha/year;
-  - the total unadjusted baseline for the PA in tC/year and tC/period;
-  - the observed project ΔC from the PA raster values;
-  - the 90% confidence interval and UNCBSL on the locked donor/reference pixels.
+  ΔC_ref,y = Σ_j w_j ΔC_j / Σ_j w_j             matching-weighted mean (A1.5.1)
+             w_j = Σ over the pairs of j of 1/k_i (Step 02 matching weights)
 
-Fundamental methodological rules
---------------------------------
-1. UNCBSL is computed only from the locked donor/reference pixels that were matched
-   and subjected to the twin test. The full donor pool is never used.
+  SE(ΔC_ref,y) = sqrt(SE_sampling² + SE_model²)
+      SE_sampling = max(unit-level SE, spatial-block cluster SE)   (conservative)
+      SE_model    = prediction error of the carbon model (A1.5.1, A1.5.6, STARR 36)
 
-2. N_control counts all matched / twin-tested PA-control rows.
-   Duplicate reference pixels are NOT removed, because the reuse of the
-   donors is part of the accepted matched-pair design and must remain represented
-   in the baseline sample.
+  UNC_BSL = 0.654 × t(0.975, df) × SE / ΔC_ref,y   (Eq. 5 / STARR 37; ≈ 1.28·SE/mean)
+            0.10 when SE cannot be calculated.
 
-3. The PA/project values are extracted from the PA raster using the project pixels
-   of Step 01. If project_df is not provided, this script reloads:
-      STARR_outputs/<RUN_ID>/01_extract/project_pixels_raw.parquet|csv
+  ΔC_BSL = max(ΔC_ref,y, 0)                       (§7.5.2, §7.7.4 — negative → 0)
+           and 0 in Phase 1 (Years 0–3, or to the expected canopy-closure year ≤ 9)
 
-4. The raster inputs can be:
+  BR_unadj,y = ΔC_BSL × A_activity × T_phase2 × 44/12        (Eq. 1 and Eq. 3, tCO2e)
+  BR_unc,y   = BR_unadj,y × (1 + UNC_BSL)                    (Eq. 5)
+  BR_crediting,y = BR_unc,y                                   (§7.6.1)
+
+The PM handoff block gives the remaining equations (Eq. 15, 21, 22, 6) with
+DAF applied once, to net removals.
+
+Raster inputs (per spec)
+------------------------
    A) a direct annual ΔC raster in tC/ha/year, or
-   B) stock rasters at T0 and at the monitoring year Y.
-
-5. The stock rasters can be in:
-   - tC/ha, no conversion;
-   - Mg AGB/ha, converted to carbon with BIOMASS_TO_CARBON_FRACTION
-     and the optional ROOT_TO_SHOOT_RATIO.
+   B) stock rasters at the previous and current monitoring dates
+      (tC/ha, or Mg AGB/ha converted with BIOMASS_TO_CARBON_FRACTION and
+      ROOT_TO_SHOOT_RATIO).
+For the first verification the previous date is the start date (T0).
 
 Output
 ------
   05_baseline_CI_UNCBSL/
     baseline_control_deltaC_distribution.parquet|csv
     project_deltaC_distribution.parquet|csv
-    baseline_CI90_UNCBSL_summary.csv
+    baseline_CI90_UNCBSL_summary.csv          (file name kept for compatibility)
     baseline_CI90_UNCBSL_report.json
     deltaC_control_CI90.png
     deltaC_project_vs_control.png
-
-Called from notebook
---------------------
-control_pixels, project_pixels, summary, report, figs, out05 = (
-    s05.run_baseline_ci_uncbsl_from_rasters(...)
-)
 """
 
 import os
@@ -67,11 +61,13 @@ warnings.filterwarnings("ignore")
 
 import json
 import math
+import hashlib
 from pathlib import Path
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -80,7 +76,7 @@ import matplotlib.pyplot as plt
 # inside the ArcGIS Pro Python (which ships GDAL/pyproj but not rasterio). The
 # raster-sampling helpers that need rasterio raise only if actually called; the
 # ArcGIS toolbox replaces those with a GDAL-based sampler and reuses the pure
-# statistical functions (CI / UNCBSL / baseline) unchanged.
+# statistical functions (UNC_BSL / baseline) unchanged.
 try:
     import rasterio
 except ImportError:
@@ -126,44 +122,75 @@ STRICT_LOCK_REQUIRED = True
 # Recommended way: os.environ["STARR_OUTPUTS_DIRNAME"] = "..." at the top of the notebook.
 OUTPUTS_DIRNAME = os.environ.get("STARR_OUTPUTS_DIRNAME", "STARR_outputs")
 
-# If the stock rasters are C_t0 and C_y, ΔC = (C_y - C_t0) / MONITORING_PERIOD_YEARS.
-# If direct ΔC rasters are used, this value is only reported.
+# Monitoring dates. ΔC of each unit = (C_current − C_previous) / Δt (A1.5.1).
+# For the first verification PREVIOUS_MONITORING_YEAR = T0 (start date).
 MONITORING_PERIOD_YEARS = 6.0
-
-# Methodological guard on the monitoring.
-# The cumulative unadjusted baseline at T0 is zero by definition.
-# The first valid endpoint after T0 is T0 + MIN_MONITORING_PERIOD_YEARS.
 T0_YEAR = 2018
 MONITORING_YEAR = 2024
+PREVIOUS_MONITORING_YEAR = None        # None → T0_YEAR
+
+# Hybrid Phases (§7.3.7, Table 12). Phase 1 (Years 0–3): baseline deemed zero.
+# Phase 2 activates no later than the start of Year 4. Under the exception of
+# §7.3.7.3(a) (high-latitude, high-elevation, arid or semi-arid areas) the
+# expected canopy-closure year is set at design certification and is <= Year 9.
+PHASE2_START_YEAR = 4
+PHASE1_EXCEPTION = False
+PHASE1_EXCEPTION_MAX_YEAR = 9
+# Kept only so that old notebooks setting it do not break: mapped to PHASE2_START_YEAR.
 MIN_MONITORING_PERIOD_YEARS = 4.0
 
-# Conservative guard on the CI against spatial autocorrelation.
-# The pixel-based CI is always reported. The block-based CI is also computed
-# when the spatial coordinates are resolvable; the final CI is max(pixel CI, block CI).
+# Verification frequency (§15.2.1(d)): at least every 5 years.
+MAX_YEARS_BETWEEN_VERIFICATIONS = 5
+
+# Conservative SE: max(unit-level SE, spatial-block cluster SE).
 USE_CONSERVATIVE_BLOCK_CI = True
 SPATIAL_BLOCK_SIZE_M = 500.0
 
-# Project/activity area in hectares.
-# Keep this value at 0.0 in the script; pass the true PA area from the notebook.
-# If left at 0.0 and no positive project_area_ha argument is provided, Step 05 stops.
+# Project/activity area in hectares (A_activity, Eq. 1). Pass it from the notebook.
 PROJECT_AREA_HA = 0.0
 
-# Normal 90% CI.
-CI90_Z_VALUE = 1.645
+# UNC_BSL (Eq. 5, Annex 10 STARR 37): 0.654 × t × SE ÷ mean rate,
+# t = two-sided 95% Student t. 0.10 when SE cannot be calculated.
+UNC_BSL_FACTOR = 0.654
+UNC_BSL_T_CONFIDENCE = 0.95
+UNC_BSL_FALLBACK = 0.10
 
 # AGB -> C conversion used only when raster_spec["units"] == "AGB_Mg_ha".
-# IPCC 2019 Refinement, Vol 4, Ch 4, Table 4.4.
-# Default R for tropical moist forest ≈ 0.24.  Set to 0.0 only if the rasters
-# already include the belowground biomass or if the BGB is excluded by design.
 BIOMASS_TO_CARBON_FRACTION = float(os.environ.get("STARR_BIOMASS_TO_CARBON_FRACTION", "0.47"))
 ROOT_TO_SHOOT_RATIO = float(os.environ.get("STARR_ROOT_TO_SHOOT_RATIO", "0.4"))
 
-# PM REQUEST: compute the unadjusted baseline ALSO when the mean control ΔC
-# is <= 0 (negative baseline), instead of zeroing it with max(x,0).
-# The GS methodology would zero it (no credit from a negative baseline), but the PMs
-# want to see the real value. With True, mean_creditable = mean_raw.
-# NB: a negative baseline is NOT creditable in GS; it remains a diagnostic estimate.
-ALLOW_NEGATIVE_BASELINE = True
+# Carbon model used for the Reference Area (A1.5, STARR 2 and STARR 36).
+#   bias_tC_ha / bias_se_tC_ha : mean bias vs independent validation data. When it
+#       differs from zero at 95% (|bias/se| > 1.96) the stocks are bias-corrected
+#       (A1.5.7). An additive bias cancels in the stock change but is still applied.
+#   rmse_tC_ha : pixel-level prediction RMSE from independent validation; turned into
+#       SE_model = sqrt(2)·RMSE/Δt / sqrt(n_spatial_blocks) (errors independent between
+#       blocks, fully correlated within a block).
+#   prediction_se_rate_tC_ha_yr : direct SE of the mean rate due to the model
+#       (overrides the RMSE route).
+# STARR 36 requires the model prediction error in the SE: Step 05 stops when neither
+# rmse_tC_ha nor prediction_se_rate_tC_ha_yr is given, unless STARR_DIAGNOSTIC_RUN=1.
+CARBON_MODEL = {
+    "name": None,
+    "independent_validation_reference": None,
+    "bias_tC_ha": None,
+    "bias_se_tC_ha": None,
+    "rmse_tC_ha": None,
+    "prediction_se_rate_tC_ha_yr": None,
+}
+DIAGNOSTIC_RUN = os.environ.get("STARR_DIAGNOSTIC_RUN", "0").strip().lower() in ("1", "true", "yes")
+
+# STARR v1.0 §7.5.2 / §7.7.4: a negative rate SHALL be set to zero. The raw value is
+# always reported as a diagnostic; True is refused.
+ALLOW_NEGATIVE_BASELINE = False
+
+# Remote-sensing QA/QC (§15.10): LUC map overall accuracy > 85 %, cloud cover over the
+# Reference Area < 20 %. Give the values to have them checked and reported.
+LUC_MAP_OVERALL_ACCURACY = None
+REFERENCE_AREA_CLOUD_COVER_PCT = None
+
+# Verify the SHA-256 of the locked Reference Area files at each verification (§15.7.3).
+VERIFY_REFERENCE_AREA_HASHES = True
 
 COORD_ROUND_DECIMALS = 7
 MIN_CONTROL_PIXELS = 2
@@ -275,7 +302,7 @@ def detect_base_dirs():
         "01": root / "01_extract",
         "02": root / "02_matching",
         "03": root / "03_twin_test",
-        "04": root / "04_reference_area",
+        "04": _dir04(root),
         "05": root / "05_baseline_CI_UNCBSL",
     }
 
@@ -299,9 +326,17 @@ def build_dirs(base_dirs=None):
         "01": root / "01_extract",
         "02": root / "02_matching",
         "03": root / "03_twin_test",
-        "04": root / "04_reference_area",
+        "04": _dir04(root),
         "05": root / "05_baseline_CI_UNCBSL",
     }
+
+
+def _dir04(root):
+    """Step 04 folder: V5 writes 04_reference_area_lock, the ArcGIS toolbox 04_reference_area."""
+    for name in ("04_reference_area_lock", "04_reference_area"):
+        if (Path(root) / name).exists():
+            return Path(root) / name
+    return Path(root) / "04_reference_area_lock"
 
 
 def load_json_if_exists(path):
@@ -636,46 +671,67 @@ def sample_delta_from_raster_spec(points_df, lon_col, lat_col, raster_spec,
 
 def validate_monitoring_period(t0_year=None, monitoring_year=None,
                                monitoring_period_years=None,
-                               min_monitoring_period_years=MIN_MONITORING_PERIOD_YEARS):
+                               min_monitoring_period_years=None,
+                               previous_monitoring_year=None,
+                               phase2_start_year=None,
+                               phase1_exception=None):
     """
-    Apply the post-T0 monitoring rule.
+    Monitoring period and Hybrid Phases (STARR §7.3.7, Table 12).
 
-    At T0 the cumulative baseline is zero. A stock-difference endpoint is valid
-    only if the monitoring period is >= the minimum number of years required.
+    - The unit change is taken between the previous and the current monitoring
+      dates (A1.5.1); for the first verification the previous date is T0.
+    - Phase 1 (Years 0 to phase2_start_year−1): baseline deemed zero.
+      phase2_start_year <= 4, or <= 9 under the §7.3.7.3(a) exception.
+    - T_phase2 = years of the monitoring period falling in Phase 2; it multiplies
+      the rate in Eq. 3.
     """
     t0 = T0_YEAR if t0_year is None else int(t0_year)
-
-    if monitoring_period_years is None:
-        my = MONITORING_YEAR if monitoring_year is None else int(monitoring_year)
-        period = float(my - t0)
-    else:
-        period = float(monitoring_period_years)
-        my = int(round(t0 + period)) if monitoring_year is None else int(monitoring_year)
-
-    if my <= t0:
-        raise ValueError(f"MONITORING_YEAR must be > T0_YEAR. Got T0={t0}, monitoring={my}.")
-
-    computed = float(my - t0)
-    explicit_years = (t0_year is not None) or (monitoring_year is not None)
-    if explicit_years and monitoring_period_years is not None and abs(period - computed) > 1e-6:
+    my = MONITORING_YEAR if monitoring_year is None else int(monitoring_year)
+    if monitoring_year is None and monitoring_period_years is not None and previous_monitoring_year is None:
+        my = int(round(t0 + float(monitoring_period_years)))
+    prev = previous_monitoring_year if previous_monitoring_year is not None else PREVIOUS_MONITORING_YEAR
+    prev = t0 if prev is None else int(prev)
+    if my <= prev:
+        raise ValueError(f"The current monitoring year ({my}) must be after the previous one ({prev}).")
+    if prev < t0:
+        raise ValueError(f"The previous monitoring year ({prev}) cannot precede T0 ({t0}).")
+    dt = float(my - prev)
+    if monitoring_period_years is not None and abs(float(monitoring_period_years) - dt) > 1e-6:
         raise ValueError(
-            f"MONITORING_PERIOD_YEARS ({period}) does not match MONITORING_YEAR - T0_YEAR ({computed}). "
-            "Correct T0_YEAR, MONITORING_YEAR, or MONITORING_PERIOD_YEARS."
-        )
+            f"monitoring_period_years ({monitoring_period_years}) does not match the elapsed time "
+            f"between the previous ({prev}) and current ({my}) monitoring dates ({dt:g}).")
 
-    if period < float(min_monitoring_period_years):
+    exc = PHASE1_EXCEPTION if phase1_exception is None else bool(phase1_exception)
+    if phase2_start_year is None:
+        phase2_start_year = (min_monitoring_period_years if min_monitoring_period_years is not None
+                             else PHASE2_START_YEAR)
+    p2 = float(phase2_start_year)
+    limit = PHASE1_EXCEPTION_MAX_YEAR if exc else 4
+    if p2 > limit:
         raise ValueError(
-            f"Invalid monitoring period: {period:g} years. The minimum required after T0 is "
-            f"{float(min_monitoring_period_years):g} years. The first valid endpoint is "
-            f"{t0 + int(min_monitoring_period_years)}."
-        )
-
+            f"Phase 2 must activate no later than Year {limit} "
+            f"({'§7.3.7.3(a) exception' if exc else 'Table 12; set PHASE1_EXCEPTION=True only under the §7.3.7.3(a) exception'}). Got Year {p2:g}.")
+    p2_start_cal = t0 + p2
+    t_phase2 = max(0.0, my - max(prev, p2_start_cal))
+    warn = []
+    if dt > MAX_YEARS_BETWEEN_VERIFICATIONS:
+        warn.append(f"{dt:g} years between monitoring dates: §15.2.1(d) requires verification at least every "
+                    f"{MAX_YEARS_BETWEEN_VERIFICATIONS} years.")
     return {
         "t0_year": int(t0),
+        "previous_monitoring_year": int(prev),
         "monitoring_year": int(my),
-        "monitoring_period_years": float(period),
-        "minimum_monitoring_period_years": float(min_monitoring_period_years),
-        "first_valid_monitoring_year": int(t0 + int(min_monitoring_period_years)),
+        "monitoring_period_years": dt,
+        "phase2_start_year_offset": p2,
+        "phase2_start_calendar_year": p2_start_cal,
+        "phase1_exception": bool(exc),
+        "years_in_phase1": float(dt - t_phase2),
+        "years_in_phase2": float(t_phase2),
+        "phase_rule": "Table 12: ΔC_BSL = 0 in Phase 1; ΔC_ref,y in Phase 2; Eq. 3 uses T_phase2",
+        "warnings": warn,
+        # legacy keys
+        "minimum_monitoring_period_years": p2,
+        "first_valid_monitoring_year": int(round(p2_start_cal)),
         "t0_cumulative_unadjusted_baseline_tC": 0.0,
         "t0_ci90_abs_tC": 0.0,
         "t0_uncbsl_status": "not_applicable_at_T0_by_definition",
@@ -729,7 +785,7 @@ def add_spatial_blocks(df, lon_col, lat_col, sample_meta,
         raster_crs = _first_raster_crs(sample_meta)
         try:
             # ArcGIS port: use pyproj (bundled) instead of rasterio.crs so the
-            # conservative block-based CI works without rasterio.
+            # conservative block-based SE works without rasterio.
             if rasterio is not None:
                 crs_obj = rasterio.crs.CRS.from_string(raster_crs) if raster_crs else None
                 is_proj = bool(crs_obj is not None and crs_obj.is_projected)
@@ -770,44 +826,6 @@ def add_spatial_blocks(df, lon_col, lat_col, sample_meta,
         "block_coordinate_source": source,
         "block_target_crs": target_crs,
         "n_spatial_blocks": n_blocks,
-    }
-
-
-def calculate_block_ci(df, delta_col="ref_deltaC_tC_ha_yr", block_col="_ci_block_id"):
-    if block_col not in df.columns:
-        return {
-            "block_ci_status": "not_computed_missing_block_id",
-            "n_control_spatial_blocks": 0,
-            "std_block_mean_deltaC_tC_ha_yr": None,
-            "se_block_tC_ha_yr": None,
-            "ci90_abs_block_tC_ha_yr": None,
-        }
-
-    work = df[[block_col, delta_col]].copy()
-    work[delta_col] = pd.to_numeric(work[delta_col], errors="coerce")
-    work = work.replace([np.inf, -np.inf], np.nan).dropna(subset=[block_col, delta_col])
-
-    block_means = work.groupby(block_col, sort=False)[delta_col].mean().dropna()
-    n_blocks = int(len(block_means))
-    if n_blocks < 2:
-        return {
-            "block_ci_status": "not_computed_insufficient_blocks",
-            "n_control_spatial_blocks": n_blocks,
-            "std_block_mean_deltaC_tC_ha_yr": None,
-            "se_block_tC_ha_yr": None,
-            "ci90_abs_block_tC_ha_yr": None,
-        }
-
-    sigma_block = float(block_means.std(ddof=1))
-    se_block = float(sigma_block / math.sqrt(n_blocks))
-    ci90_abs_block = float(CI90_Z_VALUE * se_block)
-
-    return {
-        "block_ci_status": "computed",
-        "n_control_spatial_blocks": n_blocks,
-        "std_block_mean_deltaC_tC_ha_yr": sigma_block,
-        "se_block_tC_ha_yr": se_block,
-        "ci90_abs_block_tC_ha_yr": ci90_abs_block,
     }
 
 
@@ -898,130 +916,172 @@ def resolve_project_area_ha(project_area_ha=None, project_pixels=None, project_s
     )
 
 
+def calculate_block_ci(df, delta_col="ref_deltaC_tC_ha_yr", block_col="_ci_block_id",
+                       weight_col="_w"):
+    """Cluster-robust (CR1) SE of the weighted mean on spatial blocks."""
+    if block_col not in df.columns:
+        return {"block_ci_status": "not_computed_missing_block_id",
+                "n_control_spatial_blocks": 0, "se_block_tC_ha_yr": None}
+    work = df[[block_col, delta_col] + ([weight_col] if weight_col in df.columns else [])].copy()
+    work[delta_col] = pd.to_numeric(work[delta_col], errors="coerce")
+    work = work.replace([np.inf, -np.inf], np.nan).dropna(subset=[block_col, delta_col])
+    w = work[weight_col].to_numpy(dtype=float) if weight_col in work.columns else np.ones(len(work))
+    x = work[delta_col].to_numpy(dtype=float)
+    _, inv = np.unique(work[block_col].astype(str).to_numpy(), return_inverse=True)
+    G = int(inv.max() + 1) if len(inv) else 0
+    if G < 2:
+        return {"block_ci_status": "not_computed_insufficient_blocks",
+                "n_control_spatial_blocks": G, "se_block_tC_ha_yr": None}
+    W = float(w.sum())
+    mu = float(np.sum(w * x) / W)
+    S = np.bincount(inv, weights=w * (x - mu), minlength=G)
+    se = math.sqrt(G / (G - 1.0) * float(np.sum(S ** 2))) / W
+    return {"block_ci_status": "computed", "n_control_spatial_blocks": G,
+            "se_block_tC_ha_yr": float(se)}
+
+
+def _model_prediction_se(carbon_model, delta_t, n_blocks, n_units):
+    cm = carbon_model or {}
+    if cm.get("prediction_se_rate_tC_ha_yr") is not None:
+        return float(cm["prediction_se_rate_tC_ha_yr"]), "prediction_se_rate_tC_ha_yr (direct)"
+    if cm.get("rmse_tC_ha") is not None:
+        n_ind = n_blocks if n_blocks and n_blocks >= 2 else n_units
+        se = math.sqrt(2.0) * float(cm["rmse_tC_ha"]) / float(delta_t) / math.sqrt(max(1, n_ind))
+        return float(se), (f"sqrt(2)·RMSE/Δt/sqrt(n_independent) with RMSE={cm['rmse_tC_ha']} tC/ha, "
+                           f"Δt={delta_t:g}, n_independent={n_ind} "
+                           f"({'spatial blocks' if n_blocks and n_blocks >= 2 else 'units'})")
+    return None, "not_provided"
+
+
 def calculate_control_ci(control_pixels, lon_col=None, lat_col=None, donor_sample_meta=None,
                          use_conservative_block_ci=USE_CONSERVATIVE_BLOCK_CI,
-                         spatial_block_size_m=SPATIAL_BLOCK_SIZE_M):
+                         spatial_block_size_m=SPATIAL_BLOCK_SIZE_M,
+                         carbon_model=None, delta_t_years=None):
+    """
+    ΔC_ref,y (matching-weighted mean of unit-level annualised changes) and UNC_BSL.
+
+    Rows of twin_tested_pixels are matched PAIRS; a donor reused by several activity
+    pixels appears several times. Rows are aggregated to UNIQUE reference pixels with
+    weight w_j = Σ match_weight (1/k_i per pair), then:
+      mean  = Σ w_j ΔC_j / Σ w_j
+      SE_unit  = HC1 SE of the weighted mean over unique reference pixels
+      SE_block = CR1 cluster SE over spatial blocks (when requested)
+      SE_sampling = max(SE_unit, SE_block)
+      SE_total = sqrt(SE_sampling² + SE_model²)
+      UNC_BSL = 0.654 · t(0.975, df) · SE_total / mean     (Eq. 5, STARR 37)
+    """
     df = control_pixels.copy()
     df["ref_deltaC_tC_ha_yr"] = pd.to_numeric(df["ref_deltaC_tC_ha_yr"], errors="coerce")
     df = df.replace([np.inf, -np.inf], np.nan)
     df = df[df["ref_deltaC_tC_ha_yr"].notna()].copy()
-
     if len(df) < MIN_CONTROL_PIXELS:
-        raise RuntimeError(
-            f"At least {MIN_CONTROL_PIXELS} valid matched control rows are required. Found {len(df)}."
-        )
+        raise RuntimeError(f"At least {MIN_CONTROL_PIXELS} valid matched control rows are required. Found {len(df)}.")
 
-    delta = df["ref_deltaC_tC_ha_yr"].astype(float).to_numpy()
-    n_control = int(len(delta))
-    n_unique_ref = int(df[["_ref_lon_key", "_ref_lat_key"]].drop_duplicates().shape[0]) \
-        if {"_ref_lon_key", "_ref_lat_key"}.issubset(df.columns) else None
+    has_w = "match_weight" in df.columns
+    df["_pair_w"] = pd.to_numeric(df["match_weight"], errors="coerce").fillna(0.0) if has_w else 1.0
+    keys = ["_ref_lon_key", "_ref_lat_key"]
+    agg = {"ref_deltaC_tC_ha_yr": "first", "_pair_w": "sum"}
+    for c in (lon_col, lat_col):
+        if c and c in df.columns:
+            agg[c] = "first"
+    for c in ("ref_x_utm", "ref_y_utm", "x_utm", "y_utm", "cell_xmin", "cell_ymin"):
+        if c in df.columns and c not in agg:
+            agg[c] = "first"
+    units = df.groupby(keys, sort=False).agg(agg).reset_index().rename(columns={"_pair_w": "_w"})
+    units = units[units["_w"] > 0].copy()
+    x = units["ref_deltaC_tC_ha_yr"].to_numpy(dtype=float)
+    w = units["_w"].to_numpy(dtype=float)
+    n_rows = int(len(df))
+    n_units = int(len(units))
 
-    # MEAN: over all matched rows (reused donors included) — consistent with the
-    # matched-pair design: each match represents one PA pixel. This is correct and intended.
-    mean_delta = float(np.mean(delta))
-    median_delta = float(np.median(delta))
-    sigma_control = float(np.std(delta, ddof=1))
+    W = float(w.sum())
+    mean_delta = float(np.sum(w * x) / W)
+    var_w = float(np.sum(w * (x - mean_delta) ** 2) / W)
+    sigma = math.sqrt(var_w)
+    median_unweighted = float(np.median(x))
+    se_unit = (math.sqrt(n_units / (n_units - 1.0) * float(np.sum((w * (x - mean_delta)) ** 2))) / W
+               if n_units >= 2 else None)
 
-    # A1 fix — PSEUDO-REPLICATION IN THE VARIANCE ESTIMATOR:
-    # SE = σ/√N uses N = number of INDEPENDENT OBSERVATIONS, not the number of
-    # matched rows. The reused donors and the spatially adjacent 30 m pixels are NOT
-    # independent. Using N=n_control (rows) inflates N → underestimated SE →
-    # CI too narrow → less conservative baseline (the opposite of what GS requires).
-    # Conservative count: N_effective = UNIQUE reference pixels.
-    n_eff = int(n_unique_ref) if (n_unique_ref and n_unique_ref >= MIN_CONTROL_PIXELS) else n_control
-    se_control = float(sigma_control / math.sqrt(n_eff))
-    ci90_abs_pixel = float(CI90_Z_VALUE * se_control)
-    # Naive SE/CI (N=all rows) kept only as a diagnostic.
-    se_control_naive = float(sigma_control / math.sqrt(n_control))
-    ci90_abs_pixel_naive = float(CI90_Z_VALUE * se_control_naive)
+    block_meta = {"block_status": "not_requested", "block_size_m": None,
+                  "block_coordinate_source": None, "block_target_crs": None, "n_spatial_blocks": 0}
+    block_ci = {"block_ci_status": "not_requested", "n_control_spatial_blocks": 0, "se_block_tC_ha_yr": None}
+    if use_conservative_block_ci and lon_col and lat_col and lon_col in units.columns:
+        units, block_meta = add_spatial_blocks(units, lon_col=lon_col, lat_col=lat_col,
+                                               sample_meta=donor_sample_meta or {},
+                                               block_size_m=spatial_block_size_m, block_col="_ci_block_id")
+        block_ci = calculate_block_ci(units, "ref_deltaC_tC_ha_yr", "_ci_block_id", "_w")
+    elif use_conservative_block_ci:
+        block_ci["block_ci_status"] = "not_computed_missing_lon_lat_columns"
 
-    block_meta = {
-        "block_status": "not_requested",
-        "block_size_m": None,
-        "block_coordinate_source": None,
-        "block_target_crs": None,
-        "n_spatial_blocks": 0,
-    }
-    block_ci = {
-        "block_ci_status": "not_requested",
-        "n_control_spatial_blocks": 0,
-        "std_block_mean_deltaC_tC_ha_yr": None,
-        "se_block_tC_ha_yr": None,
-        "ci90_abs_block_tC_ha_yr": None,
-    }
+    cands = []
+    if se_unit is not None:
+        cands.append(("unit_level", se_unit, n_units - 1))
+    if block_ci.get("se_block_tC_ha_yr") is not None:
+        cands.append(("spatial_block_cluster", float(block_ci["se_block_tC_ha_yr"]),
+                      int(block_ci["n_control_spatial_blocks"]) - 1))
+    if cands:
+        src, se_sampling, df_t = max(cands, key=lambda c: c[1])
+    else:
+        src, se_sampling, df_t = "not_computable", None, None
 
-    if use_conservative_block_ci:
-        if lon_col is None or lat_col is None:
-            block_ci["block_ci_status"] = "not_computed_missing_lon_lat_columns"
-        else:
-            df, block_meta = add_spatial_blocks(
-                df, lon_col=lon_col, lat_col=lat_col,
-                sample_meta=donor_sample_meta or {},
-                block_size_m=spatial_block_size_m,
-                block_col="_ci_block_id",
-            )
-            block_ci = calculate_block_ci(df, "ref_deltaC_tC_ha_yr", "_ci_block_id")
+    n_blocks = int(block_ci.get("n_control_spatial_blocks") or 0)
+    se_model, se_model_src = _model_prediction_se(carbon_model, delta_t_years or MONITORING_PERIOD_YEARS,
+                                                  n_blocks, n_units)
+    model_error_included = se_model is not None
+    if se_sampling is not None:
+        se_total = math.sqrt(se_sampling ** 2 + (se_model or 0.0) ** 2)
+    else:
+        se_total = None
 
-    ci_candidates = [ci90_abs_pixel]
-    if block_ci.get("ci90_abs_block_tC_ha_yr") is not None:
-        ci_candidates.append(float(block_ci["ci90_abs_block_tC_ha_yr"]))
-    ci90_abs_final = float(np.nanmax(ci_candidates))
-    ci90_source = "block_conservative" if ci90_abs_final > ci90_abs_pixel else "pixel_based"
-
-    ci90_lower_pixel = float(mean_delta - ci90_abs_pixel)
-    ci90_upper_pixel = float(mean_delta + ci90_abs_pixel)
-    ci90_lower_final = float(mean_delta - ci90_abs_final)
-    ci90_upper_final = float(mean_delta + ci90_abs_final)
+    t_val = (float(stats.t.ppf(0.5 + UNC_BSL_T_CONFIDENCE / 2.0, df_t))
+             if (df_t is not None and df_t >= 1) else None)
+    half = (UNC_BSL_FACTOR * t_val * se_total) if (t_val is not None and se_total is not None) else None
 
     if mean_delta > 0:
-        uncbsl_fraction = float(ci90_abs_final / mean_delta)
-        uncbsl_percent = float(uncbsl_fraction * 100.0)
-        uncbsl_status = "computed_from_final_conservative_CI"
-        crediting_note = "UNCBSL uses the final conservative CI90 on the positive mean baseline removal rate."
+        if half is not None:
+            unc = float(half / mean_delta)
+            unc_status = "computed_0.654_t95_SE_over_mean"
+        else:
+            unc = float(UNC_BSL_FALLBACK)
+            unc_status = "fallback_0.10_SE_not_computable"
+        crediting_note = "UNC_BSL applied to the positive baseline removals in Eq. 5."
     else:
-        uncbsl_fraction = None
-        uncbsl_percent = None
-        uncbsl_status = "not_applicable_mean_deltaC_zero_or_negative"
-        crediting_note = (
-            "The mean control ΔC is <= 0. The UNCBSL denominator is not valid for "
-            "crediting baseline removals; the creditable unadjusted baseline "
-            "removals are set to zero."
-        )
+        unc = None
+        unc_status = "not_applicable_rate_zero_or_negative_baseline_set_to_zero"
+        crediting_note = ("ΔC_ref,y <= 0: the unadjusted baseline is set to zero (§7.5.2, §7.7.4); "
+                          "UNC_BSL has no effect on a zero baseline.")
 
-    return df, {
-        "n_control_matched_valid_rows": n_control,
-        "n_control_unique_valid_pixels": n_unique_ref,
-        "n_control_unique_reference_pixels_represented": n_unique_ref,
-        "n_control_effective_for_se": int(n_eff),
+    lo = mean_delta - half if half is not None else None
+    hi = mean_delta + half if half is not None else None
+    return units, {
+        "n_control_matched_valid_rows": n_rows,
+        "n_control_unique_valid_pixels": n_units,
+        "n_control_unique_reference_pixels_represented": n_units,
+        "n_control_effective_for_se": int(df_t + 1) if df_t is not None else None,
+        "matching_weights_used": bool(has_w),
+        "sum_matching_weights": W,
         "mean_deltaC_control_tC_ha_yr": mean_delta,
-        "median_deltaC_control_tC_ha_yr": median_delta,
-        "std_deltaC_control_tC_ha_yr": sigma_control,
-        "se_control_tC_ha_yr": se_control,
-        "se_control_naive_all_rows_tC_ha_yr": se_control_naive,
-        "ci90_abs_pixel_naive_all_rows_tC_ha_yr": ci90_abs_pixel_naive,
-        "se_effective_n_note": (
-            "Pixel-based SE uses N_effective = UNIQUE reference pixels (anti "
-            "pseudo-replication). The MEAN uses all matched rows (reused donors "
-            "included). The *_naive_* value uses N=all rows and is diagnostic "
-            "only (it underestimates uncertainty)."
-        ),
-        "ci90_z_value": float(CI90_Z_VALUE),
-        "ci90_abs_pixel_tC_ha_yr": ci90_abs_pixel,
-        "ci90_lower_pixel_tC_ha_yr": ci90_lower_pixel,
-        "ci90_upper_pixel_tC_ha_yr": ci90_upper_pixel,
-        "ci90_abs_tC_ha_yr": ci90_abs_final,
-        "ci90_abs_final_tC_ha_yr": ci90_abs_final,
-        "ci90_lower_tC_ha_yr": ci90_lower_final,
-        "ci90_upper_tC_ha_yr": ci90_upper_final,
-        "ci90_lower_final_tC_ha_yr": ci90_lower_final,
-        "ci90_upper_final_tC_ha_yr": ci90_upper_final,
-        "ci90_final_source": ci90_source,
-        "use_conservative_block_ci": bool(use_conservative_block_ci),
+        "median_deltaC_control_unweighted_tC_ha_yr": median_unweighted,
+        "std_deltaC_control_weighted_tC_ha_yr": sigma,
+        "se_unit_level_tC_ha_yr": se_unit,
         **block_meta,
         **block_ci,
-        "uncbsl_fraction": uncbsl_fraction,
-        "uncbsl_percent": uncbsl_percent,
-        "uncbsl_status": uncbsl_status,
+        "se_sampling_tC_ha_yr": se_sampling,
+        "se_sampling_source": src,
+        "se_model_prediction_tC_ha_yr": se_model,
+        "se_model_prediction_source": se_model_src,
+        "model_prediction_error_included": bool(model_error_included),
+        "se_total_tC_ha_yr": se_total,
+        "se_control_tC_ha_yr": se_total,
+        "t_df": df_t,
+        "t_two_sided_95": t_val,
+        "unc_bsl_factor": float(UNC_BSL_FACTOR),
+        "unc_halfwidth_tC_ha_yr": half,
+        "unc_lower_tC_ha_yr": lo,
+        "unc_upper_tC_ha_yr": hi,
+        "uncbsl_fraction": unc,
+        "uncbsl_percent": (unc * 100.0) if unc is not None else None,
+        "uncbsl_status": unc_status,
         "crediting_note": crediting_note,
     }
 
@@ -1071,127 +1131,85 @@ def calculate_project_summary(project_pixels, full_project_area_ha):
 def build_unadjusted_baseline_summary(control_summary, project_summary,
                                       monitoring_period_years=MONITORING_PERIOD_YEARS,
                                       temporal_meta=None,
-                                      allow_negative_baseline=ALLOW_NEGATIVE_BASELINE):
+                                      allow_negative_baseline=False):
     """
-    Build the raw and creditable unadjusted baseline quantities.
+    Baseline removals for the monitoring period (STARR v1.0):
 
-    Raw baseline = mean control ΔC × PA area.
-    Creditable baseline removal rate = max(mean control ΔC, 0) × PA area,
-    UNLESS allow_negative_baseline=True (PM request), in which case the
-    creditable value equals the raw value even when negative.
-
-    A negative control ΔC normally cannot generate baseline removals for crediting.
-    At T0 the cumulative unadjusted baseline is zero.
+      ΔC_BSL      = max(ΔC_ref,y, 0) in Phase 2, 0 in Phase 1     (§7.5.2, §7.7.4, Table 12)
+      BC_unadj,y  = ΔC_BSL × A_activity                [tC/yr]    (Eq. 1)
+      BR_unadj,y  = ΔC_BSL × A_activity × T_phase2 × 44/12  [tCO2e]  (Eq. 3)
+      BR_unc,y    = BR_unadj,y × (1 + UNC_BSL)         [tCO2e]    (Eq. 5)
+      BR_crediting,y = BR_unc,y                                   (§7.6.1)
     """
+    if allow_negative_baseline:
+        raise ValueError(
+            "allow_negative_baseline=True is not permitted: STARR v1.0 §7.5.2 and §7.7.4 require a "
+            "negative ΔC_ref,y to be set to zero (no avoided-degradation credit). The raw value is "
+            "always reported as a diagnostic (BR_unadj_raw_*).")
+    temporal_meta = temporal_meta or {}
     mean_raw = float(control_summary["mean_deltaC_control_tC_ha_yr"])
-    # PM REQUEST: no clamp to zero if allow_negative_baseline=True.
-    mean_creditable = float(mean_raw) if allow_negative_baseline else float(max(mean_raw, 0.0))
+    rate = max(mean_raw, 0.0)
     pa_ha = float(project_summary["project_area_ha"])
     period = float(monitoring_period_years)
+    t2 = float(temporal_meta.get("years_in_phase2", period))
+    unc = control_summary.get("uncbsl_fraction")
+    unc_used = float(unc) if (unc is not None and rate > 0) else 0.0
+    co2 = 44.0 / 12.0
 
-    ci_final = float(control_summary.get("ci90_abs_final_tC_ha_yr", control_summary.get("ci90_abs_tC_ha_yr", 0.0)))
-    ci_total_yr = float(ci_final * pa_ha)
-    ci_total_period = float(ci_total_yr * period)
-
-    baseline_raw_total_yr = float(mean_raw * pa_ha)
-    baseline_raw_total_period = float(baseline_raw_total_yr * period)
-
-    baseline_creditable_total_yr = float(mean_creditable * pa_ha)
-    baseline_creditable_total_period = float(baseline_creditable_total_yr * period)
-
-    if mean_creditable > 0:
-        baseline_unc_mean = float(mean_creditable + ci_final)
-        baseline_unc_total_yr = float(baseline_creditable_total_yr + ci_total_yr)
-        baseline_unc_total_period = float(baseline_creditable_total_period + ci_total_period)
-        uncertainty_status = "computed_positive_baseline"
-    elif allow_negative_baseline and mean_creditable != 0:
-        # Negative baseline kept (PM): CI applied symmetrically.
-        baseline_unc_mean = float(mean_creditable + ci_final)
-        baseline_unc_total_yr = float(baseline_creditable_total_yr + ci_total_yr)
-        baseline_unc_total_period = float(baseline_creditable_total_period + ci_total_period)
-        uncertainty_status = "computed_negative_baseline_pm_override"
-    else:
-        baseline_unc_mean = 0.0
-        baseline_unc_total_yr = 0.0
-        baseline_unc_total_period = 0.0
-        uncertainty_status = "zeroed_non_positive_baseline"
+    bc_unadj_y_tC = rate * pa_ha if t2 > 0 else 0.0
+    br_unadj_tC = rate * pa_ha * t2
+    br_unadj = br_unadj_tC * co2
+    br_unc = br_unadj * (1.0 + unc_used)
+    br_raw = mean_raw * pa_ha * t2 * co2
 
     project_total_yr = float(project_summary["total_deltaC_project_tC_yr"])
-    project_total_period = float(project_total_yr * period)
-
-    diff_creditable_yr = float(project_total_yr - baseline_creditable_total_yr)
-    diff_creditable_period = float(project_total_period - baseline_creditable_total_period)
-    diff_raw_yr = float(project_total_yr - baseline_raw_total_yr)
-    diff_raw_period = float(project_total_period - baseline_raw_total_period)
-
-    temporal_meta = temporal_meta or {}
-
-    # ── BL_unadj,y numeric quantities intended for the PMs ─────────────────
-    # Formula (GS STARR Eq 31a): BL_unadj,y = ΔC_ref,y × A_project
-    #   ΔC_ref,y  = mean_creditable  [tC/ha/yr, max(mean_control_deltaC, 0)]
-    #   A_project = pa_ha            [ha]
-    # These are absolute numbers, NOT fractions or percentages.
-    _co2e = 44.0 / 12.0
-    bl_unadj_y_tC          = baseline_creditable_total_yr          # tC/year
-    bl_unadj_y_tCO2e       = baseline_creditable_total_yr * _co2e  # tCO2e/year
-    bl_unadj_period_tC     = baseline_creditable_total_period       # tC/period
-    bl_unadj_period_tCO2e  = baseline_creditable_total_period * _co2e  # tCO2e/period
-    bl_unadj_raw_y_tCO2e   = baseline_raw_total_yr * _co2e         # tCO2e/year (incl. negatives)
+    project_total_period = project_total_yr * period
 
     return {
-        # ── Primary outputs labeled by methodology (BL_unadj,y = ΔC_ref,y × A_project) ──
-        "BL_unadj_y_tC":              bl_unadj_y_tC,
-        "BL_unadj_y_tCO2e":           bl_unadj_y_tCO2e,
-        "BL_unadj_period_tC":         bl_unadj_period_tC,
-        "BL_unadj_period_tCO2e":      bl_unadj_period_tCO2e,
-        "BL_unadj_raw_y_tCO2e":       bl_unadj_raw_y_tCO2e,
-        "BL_unadj_formula":           "BL_unadj_y = delta_C_ref_y_tC_ha_yr * project_area_ha",
-        "delta_C_ref_y_tC_ha_yr":     mean_creditable,
-        "project_area_ha_used":       pa_ha,
-        # ── Internal / diagnostic fields ───────────────────────────────
+        # Primary outputs
+        "delta_C_ref_y_raw_tC_ha_yr": mean_raw,
+        "delta_C_ref_y_tC_ha_yr": rate,
+        "delta_C_BSL_tC_ha_yr_phase2": rate,
+        "negative_rate_set_to_zero": bool(mean_raw < 0),
+        "project_area_ha_used": pa_ha,
+        "years_in_phase1": float(temporal_meta.get("years_in_phase1", 0.0)),
+        "years_in_phase2": t2,
+        "BC_unadj_y_tC_yr": bc_unadj_y_tC,
+        "BR_unadj_tC": br_unadj_tC,
+        "BR_unadj_tCO2e": br_unadj,
+        "UNC_BSL_applied": unc_used,
+        "BR_unc_tCO2e": br_unc,
+        "BR_crediting_tCO2e": br_unc,
+        "BR_unadj_raw_tCO2e": br_raw,
+        "formulas": {
+            "Eq1": "BC_unadj,y = ΔC_ref,y × A_activity",
+            "Eq3": "BR_unadj,y = Σ_i ΔC_BSL,i × A_i × T_y × 44/12 (T_y = years in Phase 2)",
+            "Eq5": "BR_unc,y = BR_unadj,y × (1 + UNC_BSL)",
+            "7.6.1": "BR_crediting,y = BR_unc,y",
+            "7.5.2/7.7.4": "ΔC_ref,y < 0 → ΔC_BSL = 0",
+        },
+        # Legacy keys (same meaning as before, per year of Phase 2)
+        "BL_unadj_y_tC": bc_unadj_y_tC,
+        "BL_unadj_y_tCO2e": bc_unadj_y_tC * co2,
+        "BL_unadj_period_tC": br_unadj_tC,
+        "BL_unadj_period_tCO2e": br_unadj,
+        "BL_unadj_raw_y_tCO2e": mean_raw * pa_ha * co2,
         "unadjusted_baseline_mean_raw_tC_ha_yr": mean_raw,
-        "unadjusted_baseline_total_raw_tC_yr": baseline_raw_total_yr,
-        "unadjusted_baseline_total_raw_tC_period": baseline_raw_total_period,
-        "unadjusted_baseline_mean_tC_ha_yr": mean_creditable,
-        "unadjusted_baseline_total_tC_yr": baseline_creditable_total_yr,
-        "unadjusted_baseline_total_tC_period": baseline_creditable_total_period,
-        "unadjusted_baseline_negative_control_rule": (
-            "PM override active: baseline = mean_control_deltaC (even negative)"
-            if allow_negative_baseline
-            else "creditable baseline removals use max(mean_control_deltaC, 0)"),
-        "allow_negative_baseline": bool(allow_negative_baseline),
-        "ci90_abs_final_total_tC_yr": ci_total_yr,
-        "ci90_abs_final_total_tC_period": ci_total_period,
-        "baseline_uncertainty_adjusted_mean_tC_ha_yr": baseline_unc_mean,
-        "baseline_uncertainty_adjusted_total_tC_yr": baseline_unc_total_yr,
-        "baseline_uncertainty_adjusted_total_tC_period": baseline_unc_total_period,
-        "baseline_uncertainty_adjustment_status": uncertainty_status,
-        "baseline_uncertainty_double_count_warning": (
-            "WARNING double count: baseline_uncertainty_adjusted = BL + CI = "
-            "BL × (1 + CI/mean) = BL × (1 + UNCBSL). It is mathematically the SAME "
-            "uncertainty already represented by the (1+UNCBSL) factor in Eq-6. DO NOT add "
-            "baseline_uncertainty_adjusted AND apply (1+UNCBSL): choose ONE path. "
-            "Eq-6 uses BL_unadj × (1+DAF) × (1+UNCBSL) — so DO NOT also use the "
-            "baseline_uncertainty_adjusted in that calculation."
-        ),
+        "unadjusted_baseline_mean_tC_ha_yr": rate,
+        "unadjusted_baseline_total_tC_yr": bc_unadj_y_tC,
+        "unadjusted_baseline_total_tC_period": br_unadj_tC,
+        "unadjusted_baseline_total_raw_tC_yr": mean_raw * pa_ha,
+        "unadjusted_baseline_negative_control_rule": "negative ΔC_ref,y set to zero (STARR §7.5.2, §7.7.4)",
+        "allow_negative_baseline": False,
         "project_observed_total_tC_yr": project_total_yr,
         "project_observed_total_tC_period": project_total_period,
-        "project_minus_unadjusted_baseline_tC_yr": diff_creditable_yr,
-        "project_minus_unadjusted_baseline_tC_period": diff_creditable_period,
-        "project_minus_unadjusted_baseline_raw_tC_yr": diff_raw_yr,
-        "project_minus_unadjusted_baseline_raw_tC_period": diff_raw_period,
+        "project_minus_unadjusted_baseline_tC_period": project_total_period - br_unadj_tC,
         "monitoring_period_years": period,
         "t0_year": temporal_meta.get("t0_year"),
+        "previous_monitoring_year": temporal_meta.get("previous_monitoring_year"),
         "monitoring_year": temporal_meta.get("monitoring_year"),
-        "minimum_monitoring_period_years": temporal_meta.get("minimum_monitoring_period_years"),
-        "first_valid_monitoring_year": temporal_meta.get("first_valid_monitoring_year"),
-        "t0_cumulative_unadjusted_baseline_tC": 0.0,
-        "t0_ci90_abs_tC": 0.0,
-        "t0_uncbsl_status": "not_applicable_at_T0_by_definition",
-        "note": (
-            "This is the unadjusted baseline plus baseline CI/UNCBSL. It does not apply DAF, "
-            "UNCAR, leakage, permanence/risk deductions, nor the final GSVER issuance rules."
-        ),
+        "note": ("Baseline removals only (Eq. 1, 3, 5). DAF is applied once, to net removals "
+                 "(Eq. 21); activity removals, emissions, leakage and buffer are outside this step."),
     }
 
 
@@ -1200,104 +1218,56 @@ def build_unadjusted_baseline_summary(control_summary, project_summary,
 # ================================================================
 
 _TC_TO_TCO2E = 44.0 / 12.0
-_DAF_LUF_DEFAULT = 0.0125
 
 
-def _build_pm_handoff(summary, monitoring_period_years):
+def _build_pm_handoff(summary, monitoring_period_years, daf=None):
     """
-    Build a PM-ready handoff block with all the values needed to complete
-    Eq-6 (BR_crediting) and Eq-22 (nAR) of the GS STARR methodology.
+    Values and formulas to complete the crediting chain of STARR v1.0:
 
-    This function does NOT apply DAF or BR_gov — those are PM responsibilities.
-    It provides pre-computed tCO2e conversions and explicit formulas.
+      AR_adjusted,y = AR_gross,y × (1 − 0.654 × UNC_total)                 (Eq. 15)
+      nAR_y = (AR_adjusted,y − AE_y − BR_crediting,y − LE_final,y) × (1 − DAF)   (Eq. 21)
+      Δ_y   = DAF × (AR_adjusted,y − AE_y − BR_crediting,y − LE_final,y)   (Eq. 6, host Party contribution)
+      ER_issuable,y = nAR_y × (1 − BP_y)                                    (Eq. 22)
+      BE_y = 0                                                              (Eq. 4)
+
+    DAF: the default DAF of GS4GG PAA MT400-05 §5.7.1(c) for land use and forestry
+    removals, for the application period (calendar year) of the removals (§7.4.4,
+    §18.3). It is applied once, to net removals — NOT to the baseline.
+    BP_y: GS Compliance Buffer rate (§11.2). A negative nAR is carried over (§11.1.4).
     """
-    period = float(monitoring_period_years)
-    pa_ha = float(summary.get("project_area_ha", 0.0))
-
-    # BL_unadj,y = ΔC_ref,y × A_project  (GS STARR Eq 31a) — absolute number, not a fraction.
-    # Prefer the new BL_unadj_* keys exposed in build_unadjusted_baseline_summary; fallback to the legacy ones.
-    bl_mean_tC_ha_yr = float(summary.get("delta_C_ref_y_tC_ha_yr",
-                              summary.get("unadjusted_baseline_mean_tC_ha_yr", 0.0)))
-    bl_total_tC_period = float(summary.get("BL_unadj_period_tC",
-                                summary.get("unadjusted_baseline_total_tC_period", 0.0)))
-
-    # tCO2e conversions — read from the summary if already computed, otherwise converted locally
-    bl_mean_tCO2e_ha_yr   = bl_mean_tC_ha_yr * _TC_TO_TCO2E
-    bl_total_tCO2e_period = float(summary.get("BL_unadj_period_tCO2e",
-                                               bl_total_tC_period * _TC_TO_TCO2E))
-
-    # --- UNCBSL ---
-    # B5: Eq-6 uses the RAW BL_unadj (BL_unadj_period_tC above) × (1+UNCBSL).
-    # Do NOT use summary['baseline_uncertainty_adjusted_*'] here: that is already
-    # BL × (1+UNCBSL) and multiplying it again by (1+UNCBSL) would be double counting.
-    uncbsl_frac = summary.get("uncbsl_fraction")
-    uncbsl_pct = summary.get("uncbsl_percent")
-
-    # --- CI90 in tCO2e ---
-    ci90_final_tC_ha_yr = float(summary.get("ci90_abs_final_tC_ha_yr", 0.0))
-    ci90_final_tCO2e_ha_yr = ci90_final_tC_ha_yr * _TC_TO_TCO2E
-
-    # --- Observed project in tCO2e ---
-    proj_total_tC_period = float(summary.get("project_observed_total_tC_period", 0.0))
-    proj_total_tCO2e_period = proj_total_tC_period * _TC_TO_TCO2E
-
-    # --- Illustrative BR_crediting (reference for the PMs, using the DAF floor) ---
-    # Eq-6: BR_crediting = MAX[ BR_unadj × (1 + DAF) × (1 + UNCBSL), BR_gov ]
-    # BR_gov is project-specific and must be set by the PMs.
-    daf_floor = _DAF_LUF_DEFAULT
-    uncbsl_for_calc = float(uncbsl_frac) if uncbsl_frac is not None else 0.0
-    br_crediting_illustrative_tCO2e = (
-        bl_total_tCO2e_period * (1.0 + daf_floor) * (1.0 + uncbsl_for_calc)
-    )
-
+    br_cred = float(summary.get("BR_crediting_tCO2e", 0.0))
     return {
-        "scope": (
-            "Pre-calculated values for Eq-6 and Eq-22 of GS STARR Track 1 SEMDB. "
-            "DAF and BR_gov are PM responsibilities and are NOT applied here."
-        ),
+        "scope": "STARR v1.0 crediting chain. Step 05 provides BR_crediting; the PM provides AR, AE, LE, DAF and BP.",
         "tC_to_tCO2e_factor": _TC_TO_TCO2E,
-        "project_area_ha": pa_ha,
-        "monitoring_period_years": period,
-
-        # Unadjusted baseline (BL_unadj) — Eq-1
-        "BL_unadj_mean_tC_ha_yr": bl_mean_tC_ha_yr,
-        "BL_unadj_mean_tCO2e_ha_yr": bl_mean_tCO2e_ha_yr,
-        "BL_unadj_total_tC_period": bl_total_tC_period,
-        "BL_unadj_total_tCO2e_period": bl_total_tCO2e_period,
-
-        # UNCBSL — Eq-33/34
-        "UNCBSL_fraction": uncbsl_frac,
-        "UNCBSL_percent": uncbsl_pct,
-        "UNCBSL_status": summary.get("uncbsl_status"),
-
-        # CI90
-        "CI90_abs_final_tC_ha_yr": ci90_final_tC_ha_yr,
-        "CI90_abs_final_tCO2e_ha_yr": ci90_final_tCO2e_ha_yr,
-        "CI90_source": summary.get("ci90_final_source"),
-
-        # Observed project
-        "project_observed_total_tC_period": proj_total_tC_period,
-        "project_observed_total_tCO2e_period": proj_total_tCO2e_period,
-
-        # Illustrative Eq-6 (the PMs must verify DAF and set BR_gov)
-        "illustrative_DAF_used": daf_floor,
-        "illustrative_BR_crediting_tCO2e_period": br_crediting_illustrative_tCO2e,
-        "illustrative_note": (
-            f"BR_crediting = {bl_total_tCO2e_period:,.2f} × (1 + {daf_floor}) "
-            f"× (1 + {uncbsl_for_calc:.6f}) = {br_crediting_illustrative_tCO2e:,.2f} tCO2e. "
-            "The PMs must compare with BR_gov and take the MAX per Eq-6."
-        ),
-
-        # Next steps for the PMs
+        "project_area_ha": float(summary.get("project_area_ha_used", 0.0)),
+        "monitoring_period_years": float(monitoring_period_years),
+        "years_in_phase2": summary.get("years_in_phase2"),
+        "delta_C_ref_y_tC_ha_yr": summary.get("delta_C_ref_y_tC_ha_yr"),
+        "BR_unadj_tCO2e": summary.get("BR_unadj_tCO2e"),
+        "UNC_BSL": summary.get("UNC_BSL_applied"),
+        "UNC_BSL_status": summary.get("uncbsl_status"),
+        "BR_crediting_tCO2e": br_cred,
+        "BE_tCO2e": 0.0,
+        "DAF_provided": daf,
+        "equations": {
+            "Eq15": "AR_adjusted = AR_gross × (1 − 0.654 × UNC_total)",
+            "Eq21": "nAR = (AR_adjusted − AE − BR_crediting − LE_final) × (1 − DAF)",
+            "Eq6": "Δ_host = DAF × (AR_adjusted − AE − BR_crediting − LE_final)",
+            "Eq22": "ER_issuable = nAR × (1 − BP)",
+            "11.1.4": "if nAR < 0: issuance 0, |nAR| carried over and offset first in later periods",
+        },
+        "removed_from_draft": [
+            "BR_gov and MAX[...] in the crediting baseline",
+            "(1 + DAF) on the baseline",
+            "1.25% DAF floor on the baseline",
+            "10% free threshold on UNC_AR",
+        ],
         "pm_actions_required": [
-            "1. Verify or update DAF (LUF floor = 1.25%; check the host-country sectoral override)",
-            "2. Determine BR_gov (unconditional reforestation NDC target, if applicable)",
-            "3. Compute BR_crediting = MAX[ BL_unadj_tCO2e × (1+DAF) × (1+UNCBSL), BR_gov ]  (Eq-6)",
-            "4. Compute AR_final (activity removals adjusted for UNCAR)  (Eq-14/16)",
-            "5. Compute AE (activity emissions: burning, fertilizers, fuel, livestock)  (Eq-7)",
-            "6. Compute LE_final (leakage: buffer strip monitoring or yield test + 15% buffer)  (Eq-20/21)",
-            "7. Compute nAR = (AR_final - AE) - (BR_crediting - BE) - LE_final  (Eq-22, BE=0)",
-            "8. Apply the buffer rate (10-20%) for the GSVERs  (Eq-23)",
+            "1. AR_gross from the activity inventory; UNC_total (§14.3); AR_adjusted with Eq. 15",
+            "2. AE (Eq. 7) and LE_final (Eq. 20)",
+            "3. DAF: default of GS4GG PAA MT400-05 §5.7.1(c) for the calendar year of the removals",
+            "4. nAR with Eq. 21 (DAF once, on net removals) and Δ_host with Eq. 6 (report it)",
+            "5. BP = GS Compliance Buffer rate (§11.2); ER_issuable with Eq. 22",
         ],
     }
 
@@ -1308,19 +1278,21 @@ def _build_pm_handoff(summary, monitoring_period_years):
 
 def plot_delta_ci(control_df, summary, out_dir):
     v = control_df["ref_deltaC_tC_ha_yr"].dropna().astype(float)
-
+    w = control_df["_w"].astype(float) if "_w" in control_df.columns else None
     fig, ax = plt.subplots(figsize=(8, 5))
-    ax.hist(v, bins=min(60, max(10, int(np.sqrt(len(v))))), alpha=0.85, edgecolor="black")
-    ax.axvline(summary["mean_deltaC_control_tC_ha_yr"], linestyle="--", linewidth=1.5, label="Mean control ΔC")
-    ax.axvline(summary["ci90_lower_tC_ha_yr"], linestyle=":", linewidth=1.5, label="90% CI lower")
-    ax.axvline(summary["ci90_upper_tC_ha_yr"], linestyle=":", linewidth=1.5, label="90% CI upper")
-    ax.set_xlabel("ΔC locked donor/reference pixels (tC/ha/year)")
-    ax.set_ylabel("Pixel count")
-    ax.set_title("GS STARR Track 1 SEMDB — 90% confidence interval of control ΔC")
+    ax.hist(v, bins=min(60, max(10, int(np.sqrt(len(v))))), weights=w, alpha=0.85, edgecolor="black")
+    ax.axvline(summary["mean_deltaC_control_tC_ha_yr"], linestyle="--", linewidth=1.5,
+               label="ΔC_ref,y (matching-weighted mean)")
+    if summary.get("unc_lower_tC_ha_yr") is not None:
+        ax.axvline(summary["unc_lower_tC_ha_yr"], linestyle=":", linewidth=1.5, label="mean − 0.654·t·SE")
+        ax.axvline(summary["unc_upper_tC_ha_yr"], linestyle=":", linewidth=1.5, label="mean + 0.654·t·SE")
+    ax.axvline(0.0, color="black", linewidth=0.8)
+    ax.set_xlabel("ΔC of locked reference pixels (tC/ha/year)")
+    ax.set_ylabel("Matching weight")
+    ax.set_title("GS STARR v1.0 Track 1 — reference ΔC and UNC_BSL band (Eq. 5)")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8)
     plt.tight_layout()
-
     out_path = Path(out_dir) / "deltaC_control_CI90.png"
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     return fig, out_path
@@ -1510,6 +1482,30 @@ def plot_biomass_distributions(control_pixels, project_pixels, out_dir,
 # MAIN STEP
 # ================================================================
 
+def verify_reference_area_hashes(manifest, dir04):
+    """§15.7.3: at each verification the archived file hashes are re-checked."""
+    sha = (manifest or {}).get("files_sha256") or {}
+    if not sha:
+        return {"status": "no_hashes_in_manifest", "checked": 0, "mismatches": [], "missing": []}
+    checked, mism, missing = 0, [], []
+    for name, h in sha.items():
+        if name.endswith(".json") and "manifest" in name:
+            continue
+        p = Path(dir04) / name
+        if not p.exists():
+            missing.append(name)
+            continue
+        hh = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hh.update(chunk)
+        checked += 1
+        if hh.hexdigest() != h:
+            mism.append(name)
+    status = "ok" if (checked and not mism) else ("mismatch" if mism else "files_not_found")
+    return {"status": status, "checked": checked, "mismatches": mism, "missing": missing}
+
+
 def run_baseline_ci_uncbsl_from_rasters(
     base_dirs=None,
     output_dir=None,
@@ -1524,53 +1520,50 @@ def run_baseline_ci_uncbsl_from_rasters(
     monitoring_period_years=None,
     t0_year=None,
     monitoring_year=None,
-    min_monitoring_period_years=MIN_MONITORING_PERIOD_YEARS,
+    min_monitoring_period_years=None,
     use_conservative_block_ci=USE_CONSERVATIVE_BLOCK_CI,
     spatial_block_size_m=SPATIAL_BLOCK_SIZE_M,
-    allow_negative_baseline=ALLOW_NEGATIVE_BASELINE,
+    allow_negative_baseline=None,
     project_name=None,
     run_id=None,
     verbose=True,
+    previous_monitoring_year=None,
+    phase2_start_year=None,
+    phase1_exception=None,
+    carbon_model=None,
+    daf=None,
+    luc_map_overall_accuracy=None,
+    reference_area_cloud_cover_pct=None,
 ):
     """
-    Raster-based Step 05.
+    Raster-based Step 05 (STARR v1.0). See the module docstring for the equations.
 
-    Parameters
-    ----------
-    base_dirs : list[path]
-        Usually [OUTPUT_ROOT]. Used to reload the Step 01/03/04 files if the dataframes are not provided.
-    output_dir : path
-        Output folder.
-    donor_raster_spec : dict
-        Raster spec for the locked donor/reference pixels.
-    project_raster_spec : dict
-        Raster spec for the PA/project pixels.
-    twin_df : DataFrame | None
-        twin_tested_pixels from Step 03. If None, reloads from 03_twin_test.
-    project_df : DataFrame | None
-        Optional PA/project dataframe. If None and use_matched_project_rows=True, Step 05 uses twin_df
-        so that PA and control are evaluated on the same matched rows.
-    project_area_ha : float | None
-        Full project/activity area in hectares. Required for the final baseline total computations.
-    use_all_matched_rows : bool
-        If True, no coordinate deduplication is applied to the matched PA/control rows.
-    use_matched_project_rows : bool
-        If True and project_df is None, the PA values are extracted from proj_lon/proj_lat of twin_df.
-    manifest : dict | None
-        Step 04 manifest. If None, reloads from 04_reference_area.
-    monitoring_period_years : float | None
-        Overrides MONITORING_PERIOD_YEARS.
+    New parameters
+    --------------
+    previous_monitoring_year : year of the previous monitoring date (None → T0).
+    phase2_start_year        : Year of Phase 2 activation (<= 4; <= 9 with phase1_exception).
+    carbon_model             : dict like CARBON_MODEL (bias, RMSE / prediction SE).
+    daf                      : optional DAF, only echoed in the PM handoff.
+    luc_map_overall_accuracy, reference_area_cloud_cover_pct : §15.10 QA/QC values.
     """
-    if monitoring_period_years is None:
-        monitoring_period_years = MONITORING_PERIOD_YEARS
-    monitoring_period_years = float(monitoring_period_years)
+    anb = ALLOW_NEGATIVE_BASELINE if allow_negative_baseline is None else allow_negative_baseline
+    if anb:
+        raise ValueError(
+            "ALLOW_NEGATIVE_BASELINE=True is not permitted under STARR v1.0 (§7.5.2, §7.7.4): a "
+            "negative reference rate is set to zero. The raw value stays in the outputs as a diagnostic.")
 
     temporal_meta = validate_monitoring_period(
         t0_year=t0_year,
         monitoring_year=monitoring_year,
         monitoring_period_years=monitoring_period_years,
         min_monitoring_period_years=min_monitoring_period_years,
+        previous_monitoring_year=previous_monitoring_year,
+        phase2_start_year=phase2_start_year,
+        phase1_exception=phase1_exception,
     )
+    monitoring_period_years = float(temporal_meta["monitoring_period_years"])
+    cm = dict(CARBON_MODEL)
+    cm.update(carbon_model or {})
 
     root, dirs = build_dirs(base_dirs)
     out_dir = Path(output_dir) if output_dir else dirs["05"]
@@ -1579,27 +1572,66 @@ def run_baseline_ci_uncbsl_from_rasters(
     donor_spec = donor_raster_spec if donor_raster_spec is not None else DONOR_RASTER_SPEC
     project_spec = project_raster_spec if project_raster_spec is not None else PROJECT_RASTER_SPEC
 
+    manifest_path = dirs["04"] / "reference_area_FINAL_manifest.json"
     if manifest is None:
-        manifest = load_json_if_exists(dirs["04"] / "reference_area_FINAL_manifest.json")
-
-    # P3 FIX: clear message if the manifest is not resolvable (Step 04 not run
-    # or output missing) instead of an opaque NameError downstream.
-    if manifest is None:
+        manifest = load_json_if_exists(manifest_path)
+    if not manifest:
         raise RuntimeError(
             "STEP 05 blocked: Step 04 manifest not available.\n"
-            f"  Searched in: {dirs['04'] / 'reference_area_FINAL_manifest.json'}\n"
-            "Run Step 04 first (cell §6) in the same session, or pass "
-            "manifest=... explicitly, or check OUTPUT_ROOT."
-        )
-
-    if STRICT_LOCK_REQUIRED and manifest and manifest.get("lock_status") != "LOCKED":
+            f"  Searched in: {manifest_path}\n"
+            "Run Step 04 first, or pass manifest=... explicitly.")
+    if STRICT_LOCK_REQUIRED and manifest.get("lock_status") != "LOCKED":
         raise RuntimeError("STEP 05 blocked: the reference area is not LOCKED in the Step 04 manifest.")
+
+    compliance_issues = []
+    documentation_required = []
+    # Baseline Validity Period (§7.3.3, §18.2): the locked RA is valid 10 years.
+    bvp = manifest.get("baseline_validity_period") or {}
+    if bvp.get("end_year") and temporal_meta["monitoring_year"] > int(bvp["end_year"]):
+        raise RuntimeError(
+            f"STEP 05 blocked: monitoring year {temporal_meta['monitoring_year']} is after the end of the "
+            f"Baseline Validity Period ({bvp['end_year']}). The Reference Area must be re-assessed and "
+            "re-matched at the 10-year renewal (§7.3.3(c), §18.2.4).")
+    if not bvp:
+        compliance_issues.append("baseline_validity_period missing in the Step 04 manifest (lock made before STARR v1.0)")
+
+    # Hash check of the locked RA files (§15.7.3).
+    hash_check = {"status": "skipped"}
+    if VERIFY_REFERENCE_AREA_HASHES and dirs["04"].exists():
+        hash_check = verify_reference_area_hashes(manifest, dirs["04"])
+        if hash_check["status"] == "mismatch":
+            raise RuntimeError(
+                f"STEP 05 blocked: the locked Reference Area files changed since the lock "
+                f"(§15.7.3 hash check): {hash_check['mismatches']}")
+
+    # Carbon-model prediction error (STARR 36, A1.5.1).
+    if cm.get("rmse_tC_ha") is None and cm.get("prediction_se_rate_tC_ha_yr") is None:
+        if DIAGNOSTIC_RUN:
+            compliance_issues.append("carbon model prediction error not included in SE (STARR 36)")
+        else:
+            raise RuntimeError(
+                "STEP 05 blocked: STARR v1.0 requires the prediction error of the carbon model in the SE of "
+                "ΔC_ref,y (A1.5.1, A1.5.6, STARR 36). Pass carbon_model={'rmse_tC_ha': <independent "
+                "validation RMSE>} or {'prediction_se_rate_tC_ha_yr': <SE>} (see CARBON_MODEL), or set "
+                "STARR_DIAGNOSTIC_RUN=1 for a diagnostic, non-compliant run.")
+
+    # §15.10 QA/QC
+    luc = LUC_MAP_OVERALL_ACCURACY if luc_map_overall_accuracy is None else luc_map_overall_accuracy
+    cloud = REFERENCE_AREA_CLOUD_COVER_PCT if reference_area_cloud_cover_pct is None else reference_area_cloud_cover_pct
+    qaqc = {"luc_map_overall_accuracy": luc, "luc_map_accuracy_ok": (None if luc is None else bool(float(luc) > 0.85 if float(luc) <= 1 else float(luc) > 85)),
+            "reference_area_cloud_cover_pct": cloud, "cloud_cover_ok": (None if cloud is None else bool(float(cloud) < 20.0))}
+    if qaqc["luc_map_accuracy_ok"] is False or qaqc["cloud_cover_ok"] is False:
+        raise RuntimeError(f"STEP 05 blocked: remote-sensing QA/QC fails §15.10: {qaqc}")
+    if luc is None or cloud is None:
+        documentation_required.append("§15.10 QA/QC values (LUC map accuracy > 85%, RA cloud cover < 20%) not provided to Step 05")
 
     if twin_df is None:
         twin_path = _find_table(dirs["03"], "twin_tested_pixels", required=True)
         twin_df = load_df(twin_path)
     else:
         twin_path = "provided_dataframe"
+    if "twin_pass" in twin_df.columns and not bool(pd.Series(twin_df["twin_pass"]).astype(bool).all()):
+        raise RuntimeError("STEP 05 blocked: twin_tested_pixels is flagged as failing the pre-trend test.")
 
     if project_df is None:
         if use_matched_project_rows:
@@ -1613,118 +1645,101 @@ def run_baseline_ci_uncbsl_from_rasters(
 
     if verbose:
         print(f"\n{'=' * 72}")
-        print("STEP 05 — Raster-based unadjusted baseline + CI90 / UNCBSL")
+        print("STEP 05 — Unadjusted baseline + UNC_BSL (STARR v1.0)")
         print(f"RUN root                   : {root}")
-        print(f"Parallel pixels source     : {twin_path}")
-        print(f"Project pixels source      : {project_path}")
-        print(f"T0 year                    : {temporal_meta['t0_year']}")
-        print(f"Monitoring year            : {temporal_meta['monitoring_year']}")
-        print(f"Monitoring period          : {monitoring_period_years:g} years")
-        print(f"First valid endpoint       : {temporal_meta['first_valid_monitoring_year']}")
+        print(f"Matched pairs source       : {twin_path}")
+        print(f"Monitoring dates           : {temporal_meta['previous_monitoring_year']} → {temporal_meta['monitoring_year']} "
+              f"(Δt = {monitoring_period_years:g} yr)")
+        print(f"Phase 2 from               : {temporal_meta['phase2_start_calendar_year']:g} "
+              f"(years in Phase 2 this period: {temporal_meta['years_in_phase2']:g})")
+        print(f"Baseline Validity Period   : {bvp.get('start_year')}–{bvp.get('end_year')}")
+        print(f"RA hash check (§15.7.3)    : {hash_check.get('status')} ({hash_check.get('checked', 0)} files)")
+        for w_ in temporal_meta.get("warnings", []):
+            print(f"WARNING                    : {w_}")
         print(f"Output                     : {out_dir}")
         print(f"{'=' * 72}")
 
-    # 1. Locked matched controls — no deduplication by default.
     control_pixels, ref_lon_col, ref_lat_col, n_control_before, control_selection_mode = prepare_control_rows(
-        twin_df, use_all_matched_rows=use_all_matched_rows
-    )
-    if verbose:
-        print(f"\n[1] Locked controls: {n_control_before:,} rows -> {len(control_pixels):,} matched rows ({control_selection_mode})")
-
+        twin_df, use_all_matched_rows=use_all_matched_rows)
     control_pixels, donor_sample_meta = sample_delta_from_raster_spec(
-        control_pixels,
-        lon_col=ref_lon_col,
-        lat_col=ref_lat_col,
-        raster_spec=donor_spec,
-        prefix="ref",
-        monitoring_period_years=monitoring_period_years,
-    )
+        control_pixels, lon_col=ref_lon_col, lat_col=ref_lat_col,
+        raster_spec=donor_spec, prefix="ref", monitoring_period_years=monitoring_period_years)
 
-    # 2. Matched project/PA rows — no deduplication by default.
     project_pixels, proj_lon_col, proj_lat_col, n_project_before, project_selection_mode = prepare_project_rows(
-        project_df, use_all_matched_rows=use_all_matched_rows
-    )
-    if verbose:
-        print(f"[2] Project pixels : {n_project_before:,} rows -> {len(project_pixels):,} matched rows ({project_selection_mode})")
-
+        project_df, use_all_matched_rows=use_all_matched_rows)
     project_pixels, project_sample_meta = sample_delta_from_raster_spec(
-        project_pixels,
-        lon_col=proj_lon_col,
-        lat_col=proj_lat_col,
-        raster_spec=project_spec,
-        prefix="proj",
-        monitoring_period_years=monitoring_period_years,
-    )
+        project_pixels, lon_col=proj_lon_col, lat_col=proj_lat_col,
+        raster_spec=project_spec, prefix="proj", monitoring_period_years=monitoring_period_years)
 
-    # 3. Control CI / UNCBSL.
+    # Carbon-model bias correction (A1.5.7, STARR 2).
+    bias_meta = {"applied": False}
+    b, bse = cm.get("bias_tC_ha"), cm.get("bias_se_tC_ha")
+    if b is not None:
+        signif = (bse is None) or (float(bse) > 0 and abs(float(b) / float(bse)) > 1.959964)
+        bias_meta = {"bias_tC_ha": float(b), "bias_se_tC_ha": bse, "significant_95": bool(signif),
+                     "applied": bool(signif)}
+        if signif:
+            for df_, pre in [(control_pixels, "ref"), (project_pixels, "proj")]:
+                for c in (f"{pre}_C_t0_tC_ha", f"{pre}_C_y_tC_ha"):
+                    if c in df_.columns:
+                        df_[c] = df_[c] - float(b)
+                if f"{pre}_C_t0_tC_ha" in df_.columns:
+                    df_[f"{pre}_deltaC_tC_ha_yr"] = (df_[f"{pre}_C_y_tC_ha"] - df_[f"{pre}_C_t0_tC_ha"]) / monitoring_period_years
+            bias_meta["note"] = "Additive bias subtracted from both stocks (it cancels in ΔC)."
+
     control_valid, control_summary = calculate_control_ci(
-        control_pixels,
-        lon_col=ref_lon_col,
-        lat_col=ref_lat_col,
+        control_pixels, lon_col=ref_lon_col, lat_col=ref_lat_col,
         donor_sample_meta=donor_sample_meta,
         use_conservative_block_ci=use_conservative_block_ci,
         spatial_block_size_m=spatial_block_size_m,
-    )
+        carbon_model=cm, delta_t_years=monitoring_period_years)
 
-    # 4. Full PA area + observed project delta.
     full_project_area_ha, area_meta = resolve_project_area_ha(
-        project_area_ha=project_area_ha,
-        project_pixels=project_pixels,
-        project_sample_meta=project_sample_meta,
-        allow_pixel_area_fallback=False,
-    )
+        project_area_ha=project_area_ha, project_pixels=project_pixels,
+        project_sample_meta=project_sample_meta, allow_pixel_area_fallback=False)
     project_valid, project_summary = calculate_project_summary(project_pixels, full_project_area_ha)
 
-    # 4b. Biomass (AGB) statistics — project & donor, at T0 and the monitoring year.
     biomass_statistics, biomass_flat = build_biomass_statistics(
-        control_pixels, project_pixels, donor_sample_meta, project_sample_meta,
-        donor_spec, temporal_meta)
+        control_pixels, project_pixels, donor_sample_meta, project_sample_meta, donor_spec, temporal_meta)
 
-    # 5. Unadjusted baseline total.
     baseline_summary = build_unadjusted_baseline_summary(
-        control_summary,
-        project_summary,
-        monitoring_period_years=monitoring_period_years,
-        temporal_meta=temporal_meta,
-        allow_negative_baseline=allow_negative_baseline,
-    )
+        control_summary, project_summary, monitoring_period_years=monitoring_period_years,
+        temporal_meta=temporal_meta, allow_negative_baseline=False)
 
-    # Project name / run id: use the values passed from the notebook config
-    # (first cell). Fall back to the module constants only if not provided,
-    # so nothing is hard-coded in the printed/JSON output.
     _project_name = project_name if project_name is not None else PROJECT_NAME
-    _run_id       = run_id if run_id is not None else RUN_ID
+    _run_id = run_id if run_id is not None else RUN_ID
+    compliant = not compliance_issues
 
-    # 6. Combined summary.
     summary = {
         "run_id": _run_id,
         "project_name": _project_name,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "methodology": "GS STARR Track 1 SEMDB",
-        "step": "05_raster_based_unadjusted_baseline_CI90_UNCBSL",
+        "methodology": "GS4GG PAA M400-20 STARR v1.0 — Track 1 SEMDB",
+        "step": "05_unadjusted_baseline_UNCBSL",
         "n_rows_control_before_deduplication": int(n_control_before),
         "n_rows_project_before_deduplication": int(n_project_before),
-        "row_selection_mode": control_selection_mode,
         "control_row_selection_mode": control_selection_mode,
         "project_row_selection_mode": project_selection_mode,
         **control_summary,
         **project_summary,
         **baseline_summary,
         **biomass_flat,
+        "diagnostic_run": bool(DIAGNOSTIC_RUN),
+        "compliance_issues": compliance_issues,
+        "documentation_required": documentation_required,
         "coordinate_key_round_decimals": int(COORD_ROUND_DECIMALS),
         "area_metadata": area_meta,
     }
 
-    # 7. Save the outputs.
     control_out = save_df(control_valid, out_dir / "baseline_control_deltaC_distribution", OUTPUT_FORMAT)
     project_out = save_df(project_valid, out_dir / "project_deltaC_distribution", OUTPUT_FORMAT)
-
     summary_csv = out_dir / "baseline_CI90_UNCBSL_summary.csv"
-    pd.DataFrame([summary]).to_csv(summary_csv, index=False)
+    pd.DataFrame([{k: (json.dumps(v, default=str) if isinstance(v, (dict, list)) else v)
+                   for k, v in summary.items()}]).to_csv(summary_csv, index=False)
 
     figs = {}
     fig1, fig1_path = plot_delta_ci(control_valid, summary, out_dir)
-    fig2, fig2_path = plot_project_vs_control(control_valid, project_valid, out_dir)
+    fig2, fig2_path = plot_project_vs_control(control_pixels, project_valid, out_dir)
     figs["control_ci"] = fig1
     figs["project_vs_control"] = fig2
     try:
@@ -1740,51 +1755,54 @@ def run_baseline_ci_uncbsl_from_rasters(
         "run_id": _run_id,
         "project_name": _project_name,
         "timestamp_utc": summary["timestamp_utc"],
-        "methodology": "GS STARR Track 1 SEMDB",
-        "step": "05_raster_based_unadjusted_baseline_CI90_UNCBSL",
-        "purpose": (
-            "Extract carbon stock/change values from the donor and PA rasters at the previously "
-            "selected pixels and compute the unadjusted baseline plus CI90/UNCBSL."
-        ),
+        "methodology": "GS4GG PAA M400-20 STARR v1.0 — Track 1 SEMDB",
+        "step": "05_unadjusted_baseline_UNCBSL",
         "formula": {
-            "pixel_delta_from_stock": "(C_y - C_t0) / monitoring_period_years",
-            "SE_control": "sigma_control / sqrt(N_control_matched_rows)",
-            "CI90_abs": "1.645 * SE_control",
-            "UNCBSL": "CI90_abs_final / mean_deltaC_control, only if mean_deltaC_control > 0",
-            "CI90_abs_final": "max(pixel_based_CI90, block_based_CI90 when available)",
-            "unadjusted_baseline_creditable_mean": "max(mean_deltaC_control_tC_ha_yr, 0)",
-            "unadjusted_baseline_total_tC_yr": "unadjusted_baseline_creditable_mean * full_project_area_ha",
-            "unadjusted_baseline_total_tC_period": "unadjusted_baseline_total_tC_yr * monitoring_period_years",
+            "unit_delta": "ΔC_j = (C_j,current − C_j,previous) / Δt   (A1.5.1)",
+            "delta_C_ref": "Σ w_j ΔC_j / Σ w_j, w_j = Σ_pairs 1/k_i   (A1.5.1)",
+            "SE": "sqrt(max(SE_unit, SE_block)² + SE_model²)   (A1.5.1, STARR 36)",
+            "UNC_BSL": "0.654 × t(0.975, df) × SE / ΔC_ref,y; 0.10 if SE not computable   (Eq. 5, STARR 37)",
+            "negative_rate": "ΔC_BSL = max(ΔC_ref,y, 0)   (§7.5.2, §7.7.4)",
+            "phases": "ΔC_BSL = 0 in Phase 1 (Table 12)",
+            "Eq3": "BR_unadj = ΔC_BSL × A_activity × T_phase2 × 44/12",
+            "Eq5": "BR_unc = BR_unadj × (1 + UNC_BSL) = BR_crediting",
         },
         "input_files": {
             "twin_tested_pixels": str(twin_path),
-            "project_pixels_raw": str(project_path),
-            "reference_area_manifest": str(dirs["04"] / "reference_area_FINAL_manifest.json"),
+            "project_pixels": str(project_path),
+            "reference_area_manifest": str(manifest_path),
         },
         "temporal_rule": temporal_meta,
-        "raster_sampling": {
-            "donor_reference": donor_sample_meta,
-            "project_pa": project_sample_meta,
-        },
+        "baseline_validity_period": bvp,
+        "reference_area_hash_check": hash_check,
+        "carbon_model": cm,
+        "carbon_model_bias_correction": bias_meta,
+        "remote_sensing_qaqc": qaqc,
+        "matching_specification_sha256": manifest.get("matching_specification_sha256"),
+        "raster_sampling": {"donor_reference": donor_sample_meta, "project_pa": project_sample_meta},
         "biomass_statistics": biomass_statistics,
         "summary": summary,
+        "compliance_status": "compliant_inputs" if compliant else "NON_COMPLIANT_DIAGNOSTIC",
+        "compliance_issues": compliance_issues,
+        "documentation_required": documentation_required + [
+            "Carbon model documentation and independent validation (A1.5.2-A1.5.7)",
+            "Woody vegetation comparability evidence (§7.3.4.6, A1.3.4)",
+            "Audit trail of any masked/replaced reference pixels (§7.3.3(e), A1.6)",
+        ],
         "compliance_notes": [
-            "N_control is based on all locked matched control rows subjected to the parallel test; duplicate reference pixels are not removed.",
-            "The full donor pool is not used for UNCBSL.",
-            "PA/project values are extracted from the matched project rows by default, without deduplication; the mean of the matched rows is scaled to the full PA area provided by the notebook.",
-            "At T0 the cumulative unadjusted baseline and the CI are zero by definition.",
-            "The post-T0 baseline computation is blocked unless monitoring_year - T0_YEAR >= MIN_MONITORING_PERIOD_YEARS.",
-            "A negative mean control ΔC is kept as diagnostic but creditable baseline removals are set to zero.",
-            "The CI90 is reported on a pixel basis and, when possible, on a block basis; the final CI uses the larger value.",
-            "This step reports an unadjusted baseline and the baseline uncertainty; it does not apply DAF nor compute the final GSVERs.",
-            "If the mean control ΔC is <= 0, UNCBSL is not applicable for crediting baseline removals.",
+            "ΔC_ref,y is the matching-weighted mean of the unit-level annualised changes of the locked reference pixels (A1.5.1).",
+            "The SE includes the carbon-model prediction error (STARR 36) and is the larger of the unit-level and spatial-block SE.",
+            "UNC_BSL = 0.654 × t95 × SE / mean (Eq. 5); the draft 1.645·SE/mean is no longer used.",
+            "A negative ΔC_ref,y is set to zero; the raw value is reported only as a diagnostic.",
+            "Phase 1 years carry a zero baseline (Table 12).",
+            "DAF is not applied to the baseline: it is applied once to net removals in Eq. 21.",
         ],
         "reference_area_manifest_summary": {
-            "lock_status": manifest.get("lock_status") if manifest else None,
-            "reference_area_definition": manifest.get("reference_area_definition", {}) if manifest else {},
-            "monitoring": manifest.get("monitoring", {}) if manifest else {},
+            "lock_status": manifest.get("lock_status"),
+            "reference_area_definition": manifest.get("reference_area_definition", {}),
+            "monitoring": manifest.get("monitoring", {}),
         },
-        "pm_handoff_crediting": _build_pm_handoff(summary, monitoring_period_years),
+        "pm_handoff_crediting": None,
         "outputs": {
             "control_deltaC_distribution": str(control_out),
             "project_deltaC_distribution": str(project_out),
@@ -1795,83 +1813,44 @@ def run_baseline_ci_uncbsl_from_rasters(
             "fig_biomass_distribution": (str(fig3_path) if fig3_path else None),
         },
     }
-
+    report["pm_handoff_crediting"] = _build_pm_handoff(summary, monitoring_period_years, daf)
     report_json = out_dir / "baseline_CI90_UNCBSL_report.json"
     with open(report_json, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+        json.dump(report, f, indent=2, default=str)
 
     if verbose:
+        def _fmt(v, f="{:.6f}"):
+            return "n/a" if v is None else f.format(v)
         print(f"\n{'=' * 72}")
-        print("STEP 05 RESULTS")
+        print("STEP 05 RESULTS (STARR v1.0)")
         print(f"{'─' * 72}")
-        print(f"Valid matched controls         : {summary['n_control_matched_valid_rows']:,}")
-        print(f"Unique reference px represented : {summary['n_control_unique_reference_pixels_represented']:,}")
-        print(f"Valid matched PA rows          : {summary['n_project_matched_valid_rows']:,}")
-        print(f"Unique PA px represented       : {summary['n_project_unique_pixels_represented']:,}")
-        print(f"Project area used              : {summary['project_area_ha']:,.4f} ha")
-        print(f"{'─' * 72}")
-        # ── Biomass / carbon statistics (project & donor, T0 and monitoring year) ──
+        print(f"Matched pairs / unique reference px : {summary['n_control_matched_valid_rows']:,} / "
+              f"{summary['n_control_unique_reference_pixels_represented']:,}")
+        print(f"Activity area used                  : {summary['project_area_ha']:,.4f} ha")
         _u = biomass_statistics.get("source_units", "")
-        print(f"Stock statistics — mean (n)  [biomass {_u} | carbon tC/ha | CO2e tCO2e/ha]:")
-        for _lbl, _key in [("Project  T0", "project_t0"),
-                           ("Project  Ty", "project_monitoring"),
-                           ("Donor    T0", "donor_t0"),
-                           ("Donor    Ty", "donor_monitoring")]:
+        for _lbl, _key in [("Project  prev", "project_t0"), ("Project  curr", "project_monitoring"),
+                           ("Donor    prev", "donor_t0"), ("Donor    curr", "donor_monitoring")]:
             _g = biomass_statistics.get(_key, {})
             if _g.get("n"):
-                _b = _g.get("biomass", {}); _c = _g.get("carbon_tC_ha", {}); _o = _g.get("co2e_tCO2e_ha", {})
-                print(f"    {_lbl:12s}: {_b.get('mean', float('nan')):>10,.2f} | "
-                      f"{_c.get('mean', float('nan')):>9,.2f} | "
-                      f"{_o.get('mean', float('nan')):>10,.2f}   (n={_g['n']:,})")
-        _pc = biomass_statistics.get("project_mean_change_t0_to_monitoring", {})
-        _dc = biomass_statistics.get("donor_mean_change_t0_to_monitoring", {})
-        if _pc.get("biomass") is not None:
-            print(f"    mean Δ T0→Ty  project: {_pc.get('biomass'):+,.2f} {_u} | "
-                  f"{_pc.get('carbon_tC_ha'):+,.2f} tC/ha | {_pc.get('co2e_tCO2e_ha'):+,.2f} tCO2e/ha")
-        if _dc.get("biomass") is not None:
-            print(f"    mean Δ T0→Ty  donor  : {_dc.get('biomass'):+,.2f} {_u} | "
-                  f"{_dc.get('carbon_tC_ha'):+,.2f} tC/ha | {_dc.get('co2e_tCO2e_ha'):+,.2f} tCO2e/ha")
+                _b = _g.get("biomass", {}); _c = _g.get("carbon_tC_ha", {})
+                print(f"    {_lbl:13s}: {_b.get('mean', float('nan')):>10,.2f} {_u} | "
+                      f"{_c.get('mean', float('nan')):>9,.2f} tC/ha  (n={_g['n']:,})")
         print(f"{'─' * 72}")
-        # ── Primary output: BL_unadj,y = ΔC_ref,y × A_project (GS STARR Eq 31a) ──
-        # These are the numbers a PM needs — absolute tC and tCO2e, NOT fractions.
-        print(f"  ΔC_ref,y (creditable)        : {summary['delta_C_ref_y_tC_ha_yr']:+.6f} tC/ha/year")
-        print(f"  A_project                    : {summary['project_area_ha_used']:,.4f} ha")
-        print(f"  BL_unadj,y  [tC/year]        : {summary['BL_unadj_y_tC']:+,.4f} tC/year")
-        print(f"  BL_unadj,y  [tCO2e/year]     : {summary['BL_unadj_y_tCO2e']:+,.4f} tCO2e/year  ← primary PM value")
-        print(f"  BL_unadj    [tCO2e/period]   : {summary['BL_unadj_period_tCO2e']:+,.4f} tCO2e   ← primary PM value")
-        print(f"{'─' * 72}")
-        print(f"  [diagnostic] ΔC_ref,y raw    : {summary['mean_deltaC_control_tC_ha_yr']:+.6f} tC/ha/year (before max(x,0))")
-        print(f"  [diagnostic] BL_unadj raw/year : {summary['unadjusted_baseline_total_raw_tC_yr']:+,.4f} tC/year")
-        print(f"  N rows / N effective (SE)    : {summary['n_control_matched_valid_rows']:,} / {summary['n_control_effective_for_se']:,}")
-        print(f"  [diagnostic] CI90 pixel (Neff): ±{summary['ci90_abs_pixel_tC_ha_yr']:.6f} tC/ha/year")
-        print(f"  [diagnostic] CI90 pixel naive : ±{summary['ci90_abs_pixel_naive_all_rows_tC_ha_yr']:.6f} tC/ha/year (N=all rows, underestimate)")
-        print(f"  [diagnostic] CI90 final      : ±{summary['ci90_abs_final_tC_ha_yr']:.6f} tC/ha/year ({summary['ci90_final_source']})")
-        if summary["uncbsl_fraction"] is None:
-            print(f"  [diagnostic] UNCBSL          : NOT APPLICABLE ({summary['uncbsl_status']})")
-        else:
-            print(f"  [diagnostic] UNCBSL fraction : {summary['uncbsl_fraction']:.6f}  ({summary['uncbsl_percent']:.2f}%)"
-                  "  [uncertainty ratio, used in Eq-6 — not the baseline value]")
-        print(f"  BL_unadj + CI period (tC)    : {summary['baseline_uncertainty_adjusted_total_tC_period']:,.4f} tC")
-        print(f"  Project observed (tC/period) : {summary['project_observed_total_tC_period']:,.4f} tC")
-        print(f"  Project − BL_unadj (tC/per.) : {summary['project_minus_unadjusted_baseline_tC_period']:,.4f} tC")
-        print(f"  Output                       : {out_dir}")
+        print(f"  ΔC_ref,y raw (weighted)    : {summary['delta_C_ref_y_raw_tC_ha_yr']:+.6f} tC/ha/yr")
+        print(f"  ΔC_BSL (negative → 0)      : {summary['delta_C_ref_y_tC_ha_yr']:+.6f} tC/ha/yr")
+        print(f"  SE sampling / model / total: {_fmt(summary['se_sampling_tC_ha_yr'])} / "
+              f"{_fmt(summary['se_model_prediction_tC_ha_yr'])} / {_fmt(summary['se_total_tC_ha_yr'])} "
+              f"({summary['se_sampling_source']})")
+        print(f"  t(0.975, df={summary['t_df']})        : {_fmt(summary['t_two_sided_95'], '{:.4f}')}")
+        print(f"  UNC_BSL                    : {_fmt(summary['uncbsl_fraction'])} ({summary['uncbsl_status']})")
+        print(f"  Years in Phase 2           : {summary['years_in_phase2']:g} of {monitoring_period_years:g}")
+        print(f"  BR_unadj (Eq. 3)           : {summary['BR_unadj_tCO2e']:,.2f} tCO2e")
+        print(f"  BR_crediting (Eq. 5)       : {summary['BR_crediting_tCO2e']:,.2f} tCO2e   ← value for Eq. 21")
+        print(f"  [diagnostic] BR raw        : {summary['BR_unadj_raw_tCO2e']:,.2f} tCO2e (before the zero rule)")
+        if compliance_issues:
+            print(f"  COMPLIANCE ISSUES          : {compliance_issues}")
+        print(f"  Output                     : {out_dir}")
         print(f"{'=' * 72}")
-
-        # Crediting handoff summary for the PMs.
-        ho = report.get("pm_handoff_crediting", {})
-        if ho:
-            print(f"\n{'─' * 72}")
-            print("PM HANDOFF CREDITING  (values for Eq-6 / Eq-22)")
-            print(f"{'─' * 72}")
-            print(f"  BL_unadj,y  (tCO2e/year)      : {summary['BL_unadj_y_tCO2e']:+,.2f}")
-            print(f"  BL_unadj    (tCO2e/period)    : {summary['BL_unadj_period_tCO2e']:+,.2f}")
-            print(f"  UNCBSL fraction [Eq-6 factor] : {ho.get('UNCBSL_fraction', 'N/A')}")
-            print(f"  CI90 final (tCO2e/ha/year)    : {ho.get('CI90_abs_final_tCO2e_ha_yr', 0):,.6f}")
-            print(f"  Project observed (tCO2e/per.) : {ho.get('project_observed_total_tCO2e_period', 0):,.2f}")
-            print(f"  Illustrative BR_crediting     : {ho.get('illustrative_BR_crediting_tCO2e_period', 0):,.2f} tCO2e")
-            print(f"  DAF used (illustrative)       : {ho.get('illustrative_DAF_used', 'N/A')}")
-            print(f"  >> {ho.get('illustrative_note', '')}")
-            print(f"{'─' * 72}")
 
     return control_valid, project_valid, summary, report, figs, out_dir
 

@@ -138,14 +138,27 @@ PLOT_MAX_DONOR_BOXES = 50_000
 # Set to None to skip the corresponding filter.
 
 # FOREST areas at T0 2018 (to be excluded from donor AND from PA).
-FNF_SHAPEFILE = (
-
-)
+FNF_SHAPEFILE = None
 
 # ELIGIBLE areas for the donor pool (non-forest for 10 years before T0).
 # Applied only to the donor, not to the PA.
-ELIGIBLE_SHAPEFILE = (
-)
+ELIGIBLE_SHAPEFILE = None
+
+# ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
+# Polygons whose pixels are REMOVED from the donor pool: the risk-based Leakage
+# Monitoring Zone (Section 10.4.7-10.4.9), protected areas, mining, third-party
+# carbon activities, non-carbon planting programmes and other distortive areas.
+# {label: path}. The GEE export can already mask them (LMZ_ASSET,
+# EXCLUDE_PROTECTED_AREAS, DONOR_EXCLUSION_ASSETS); list here the layers that are
+# only available locally. The count removed per layer is written to
+# extraction_report.json (A1.4.3: report exclusions and their effect).
+DONOR_EXCLUSION_SHAPEFILES = {
+    # "leakage_monitoring_zone": "/path/LMZ.shp",
+    # "protected_areas": "/path/WDPA_clip.shp",
+    # "mining": "/path/mining.shp",
+    # "other_carbon_projects": "/path/carbon_projects.shp",
+    # "non_carbon_plantings": "/path/plantations.shp",
+}
 
 # ── TOGGLE ELIGIBILITY DONOR ─────────────────────────────────────────
 # GS STARR does NOT expressly require the eligibility filter over the WHOLE
@@ -1092,6 +1105,22 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
             use_eligibility=_use_eligibility,
         )
         _purge(label=f"SHP donor filter ({n_before:,}->{len(donor_df):,})")
+
+    # ── DONOR EXCLUSIONS (LMZ, protected areas, mining, other carbon projects) ──
+    excl_audit = shp_audit.setdefault("donor_exclusions", {})
+    for _lbl, _shp in (DONOR_EXCLUSION_SHAPEFILES or {}).items():
+        if not _shp:
+            continue
+        print(f"\n[3c] DONOR exclusion '{_lbl}': remove pixels INSIDE {Path(_shp).name}")
+        _mask, _tr = rasterize_shp_to_tif_grid(
+            _shp, str(donor_tiles[0]), crs_src, SHP_ALL_TOUCHED,
+            clip_window=donor_clip_win, clip_transform=donor_clip_tr)
+        donor_df, _kept, _rem = filter_df_by_mask(
+            donor_df, _mask, _tr, inside=False, label=f"  {_lbl} (inside=remove)")
+        del _mask
+        excl_audit[_lbl] = {"path": str(_shp), "removed_n": int(_rem), "kept_n": int(_kept)}
+        if len(donor_df) == 0:
+            raise RuntimeError(f"Donor exclusion '{_lbl}' removed all donor pixels.")
 
     # ── METADATA ──────────────────────────────────────────────────────
     tr_dict = None

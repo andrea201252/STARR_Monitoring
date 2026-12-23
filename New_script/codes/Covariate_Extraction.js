@@ -36,8 +36,22 @@ var EXPORT_FOLDER = 'Muraca_Caia_New_V2';
 
 // Donor search buffer around the PA.
 var MAX_DISTANCE_FROM_PROJECT_KM = 50;
-// Exclusion zone around the PA (leakage buffer).
-var CONTROL_EXCLUSION_KM         = 5;
+
+// ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
+// Leakage Monitoring Zone: risk-based polygon delineated under Section 10.4.7-10.4.9
+// (mobility of displaced activities, land suitability, tenure, access...).
+// It MUST be excluded from the donor pool. Upload it as an asset and set its id here.
+var LMZ_ASSET = '';
+// Provisional only: used when LMZ_ASSET is empty. STARR v1.0 replaced the fixed
+// 5 km exclusion with the risk-based LMZ; a fixed distance does not replace it
+// (A1.2.2), so the export prints a warning until LMZ_ASSET is set.
+var CONTROL_EXCLUSION_KM = 5;
+// Protected areas are masked from the donor pool (WDPA, polygons).
+var EXCLUDE_PROTECTED_AREAS = true;
+var WDPA_ASSET = 'WCMC/WDPA/current/polygons';
+// Other areas to mask (FeatureCollection asset ids): mining, third-party carbon
+// activities, non-carbon planting programmes, other distortive elements.
+var DONOR_EXCLUSION_ASSETS = [];
 
 var CLIP_TO_COUNTRY = true;
 
@@ -177,14 +191,24 @@ if (CLIP_TO_COUNTRY) {
 
 var projectBufferGeom    = cleanGeom(
   projectGeom.buffer(MAX_DISTANCE_FROM_PROJECT_KM * 1000, ee.ErrorMargin(100)));
-var projectExclusionGeom = cleanGeom(
-  projectGeom.buffer(CONTROL_EXCLUSION_KM * 1000, ee.ErrorMargin(100)));
+var projectExclusionGeom;
+if (LMZ_ASSET !== '') {
+  var lmzFc = ee.FeatureCollection(LMZ_ASSET);
+  projectExclusionGeom = cleanGeom(projectGeom.union(lmzFc.geometry(), ee.ErrorMargin(10)));
+  print('Donor exclusion: Activity Area + Leakage Monitoring Zone (' + LMZ_ASSET + ')');
+} else {
+  projectExclusionGeom = cleanGeom(
+    projectGeom.buffer(CONTROL_EXCLUSION_KM * 1000, ee.ErrorMargin(100)));
+  print('WARNING: LMZ_ASSET not set. Provisional ' + CONTROL_EXCLUSION_KM +
+        ' km exclusion used. STARR v1.0 requires the risk-based Leakage Monitoring ' +
+        'Zone (Sections 10.4.7-10.4.9, A1.2.2): set LMZ_ASSET before the final export.');
+}
 
 // Landsat analysis zone (wide — needed to collect images)
 var rawDonorSearchGeom = cleanGeom(
   safeIntersect(projectBufferGeom, analysisEcoGeom));
 
-// Donor export zone: buffer ∩ ecoregion \ 5 km exclusion
+// Donor export zone: buffer ∩ ecoregion \ (Activity Area ∪ Leakage Monitoring Zone)
 // Does not apply forest/eligible filters — Python handles that with the shapefiles.
 var donorExportGeom = cleanGeom(
   rawDonorSearchGeom.difference(projectExclusionGeom, ee.ErrorMargin(100)));
@@ -442,9 +466,28 @@ var validCovMask = ndviT0.mask()
   .and(hwsdSoilMask)
   .rename('valid_covariate_mask');
 
-// Final masks: valid covariates + no permanent water
+// Donor exclusion masks (protected areas, mining, other carbon activities,
+// non-carbon plantings). Painted to a raster: 1 = excluded.
+var exclusionFcs = [];
+if (EXCLUDE_PROTECTED_AREAS) {
+  exclusionFcs.push(ee.FeatureCollection(WDPA_ASSET)
+    .filterBounds(rawDonorSearchGeom)
+    .filter(ee.Filter.neq('STATUS', 'Proposed')));
+}
+DONOR_EXCLUSION_ASSETS.forEach(function (a) {
+  exclusionFcs.push(ee.FeatureCollection(a).filterBounds(rawDonorSearchGeom));
+});
+var donorExclusionMask = ee.Image(0).byte();
+exclusionFcs.forEach(function (fc) {
+  donorExclusionMask = donorExclusionMask.paint(fc, 1);
+});
+donorExclusionMask = donorExclusionMask.rename('donor_excluded');
+print('Donor exclusion layers (besides LMZ):', exclusionFcs.length,
+      '| protected areas:', EXCLUDE_PROTECTED_AREAS);
+
+// Final masks: valid covariates + no permanent water + not excluded
 // No forest filter — Python handles it.
-var donorValidMask   = validCovMask.and(baseMaskDonor)
+var donorValidMask   = validCovMask.and(baseMaskDonor).and(donorExclusionMask.not())
   .clip(donorExportGeom).rename('donor_valid_mask');
 var projectValidMask = validCovMask.and(baseMaskProject)
   .clip(projectGeom).rename('project_valid_mask');

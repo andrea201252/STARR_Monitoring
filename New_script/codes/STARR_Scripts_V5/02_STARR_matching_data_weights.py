@@ -2,33 +2,51 @@
 """
 ============================================================
 GS STARR – Track 1 SEMDB  |  02_STARR_matching_data_weights.py
-STEP 02 — Hard-Caliper + Weighted Mahalanobis KNN Matching
+STEP 02 — Pre-registered Propensity-Score Matching (STARR v1.0)
 ============================================================
 
-MANUAL PARAMETERS:
-  K_NEIGHBOURS          number of final selected KNN neighbours
-  KNN_QUERY_CANDIDATES  candidates searched before the calipers (≥ K_NEIGHBOURS)
-  N_DONOR_SAMPLE        donor sampling; if None=all
-  ALLOW_TEXTURE_FALLBACK
-  MAX_DONOR_REUSE
+Methodology: GS4GG PAA M400-20 STARR v1.0 (23/12/2026), Section 7.3.4 and Annex 1.
 
-WHAT'S NEW in v04 compared to the previous version:
-  - VECTORIZED HARD CALIPERS: the caliper check no longer uses a Python loop
-    per pixel per candidate, but pre-extracts numpy arrays from donor_df
-    and performs the comparisons in numpy → 10-50x faster.
-  - Removed the use of pandas iloc for each candidate (it was the bottleneck).
-  - KNN logic adapted from the QGIS PlotMatcherAlgorithm: uses the same
-    Mahalanobis metric (VI = inv(Σ_LedoitWolf)) but with Cholesky whitening + ball_tree
-    instead of brute-force cdist, which does not scale beyond 50k donor pixels.
+What this step does
+-------------------
+ 1. Loads the PRE-REGISTERED matching specification (starr_preregistration.py,
+    optionally overridden by a JSON file) and freezes it with its SHA-256 in
+    02_matching/matching_specification.json (§7.3.3(d), A1.2.1). If a registered
+    specification is provided (env STARR_REGISTERED_SPEC) the run stops when the
+    active specification differs from it: no specification search.
+ 2. Estimates the propensity score (logistic regression, IRLS) of being an
+    Activity Area pixel on the z-scored continuous covariates (§7.3.4.5, A1.3.2).
+    Mean annual precipitation is a PS covariate and must pass the SMD test
+    (Table 11).
+ 3. Matches each Activity Area pixel to its nearest donor(s) on the logit PS,
+    within the pre-declared caliper (footnote 3), inside exact strata of the
+    categorical covariates (soil texture class, tenure, ecoregion and, when
+    available, woody-vegetation class) and within the Table 11 pair tolerances
+    (elevation ±200 m, slope ±10°).
+ 4. Computes matching weights (1/k_i for each pair; summed per control pixel),
+    used by Step 03 and Step 05 (A1.5.1: weighted mean with the matching weights).
+ 5. Balance diagnostics (§7.3.4.7, A1.3.3): SMD of every continuous covariate,
+    Activity Area vs weighted Reference Area, before and after matching. A match
+    with any SMD >= 0.10 is INVALID.
+ 6. Pre-activity vegetation (Table 11): two one-sided tests (TOST) that the
+    5-year mean NDVI before the start date is equivalent between the Activity
+    Area and the Reference Area, with the pre-registered margin.
+ 7. Writes matching_summary.json with matching_valid = True/False. When False,
+    Step 04 refuses to lock the Reference Area (pre-registered consequence).
 
-Hard calipers (GS STARR Annex 1 Table A.3):
-  SOC_g_kg       ±10% of the project mean
-  NDVI_t0        ±10% of the project mean
-  elevation      ±200 m
-  slope_deg      ±10°
-  dist_roads_km  ±1 km
-  texture_class  exact match (WRB2 → soil texture class)
-  tenure_col     exact match if present
+The draft-era hard calipers on SOC (±10%), NDVI_t0 (±10%) and road distance
+(±1 km) and the Mahalanobis KNN were removed: STARR v1.0 prescribes PSM and
+Table 11 no longer lists those tolerances.
+
+MANUAL PARAMETERS (environment variables survive the runner's module reloads):
+  STARR_K_NEIGHBOURS          matching ratio k (overrides spec.matching.ratio_k)
+  STARR_KNN_QUERY_CANDIDATES  PS candidates screened per unit (spec.matching.candidate_window)
+  STARR_N_DONOR_SAMPLE        donor cap (spec.donor_pool.donor_cap_n); none/all/0 = all
+  STARR_SPEC_PATH             JSON file overriding DEFAULT_SPEC
+  STARR_REGISTERED_SPEC       registered matching_specification.json to enforce
+  STARR_DIAGNOSTIC_RUN        1 = allow running without tenure data (outputs flagged non-compliant)
+Changing any of these changes the specification hash: decide them BEFORE
+examining outcomes.
 """
 
 import warnings
@@ -36,6 +54,7 @@ warnings.filterwarnings("ignore")
 
 import gc
 import os
+import sys
 import json
 import time
 from pathlib import Path
@@ -45,11 +64,6 @@ import numpy as np
 import pandas as pd
 import matplotlib
 import matplotlib.pyplot as plt
-
-from scipy.linalg import cholesky as scipy_cholesky
-from sklearn.neighbors import NearestNeighbors
-from sklearn.preprocessing import StandardScaler
-from sklearn.covariance import LedoitWolf
 
 
 def _is_notebook():
@@ -64,24 +78,27 @@ def _is_notebook():
 if not _is_notebook():
     matplotlib.use("Agg")
 
+try:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    _HERE = os.getcwd()
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import starr_preregistration as prereg  # noqa: E402
+
 
 # ── MANUAL PARAMETERS ────────────────────────────────────────────────
-#
-# ALL editable from the notebook §1. They are read from environment variables
-# so the value SURVIVES the internal module reloads done by 00b/00 (setting
-# s02.K_NEIGHBOURS = ... as a module attribute does NOT reach the fresh copy
-# that 00b re-imports; an env var does). The notebook sets:
-#   os.environ["STARR_K_NEIGHBOURS"], ["STARR_KNN_QUERY_CANDIDATES"],
-#   ["STARR_N_DONOR_SAMPLE"], ["STARR_KNN_N_JOBS"].
+
 def _env_int(name, default):
     v = os.environ.get(name)
     try:
-        return int(float(v)) if v not in (None, "") else int(default)
+        return int(float(v)) if v not in (None, "") else (None if default is None else int(default))
     except Exception:
-        return int(default)
+        return None if default is None else int(default)
+
 
 def _env_int_or_none(name, default):
-    """Returns None when the env var is 'none'/'all'/'0'/'' (→ use all donors)."""
+    """None when the env var is 'none'/'all'/'0' (→ use all donors)."""
     v = os.environ.get(name)
     if v is None or v == "":
         return default
@@ -92,159 +109,84 @@ def _env_int_or_none(name, default):
     except Exception:
         return default
 
-K_NEIGHBOURS          = _env_int("STARR_K_NEIGHBOURS", 1)
-KNN_QUERY_CANDIDATES  = _env_int("STARR_KNN_QUERY_CANDIDATES", 150)   # candidates per pixel; adaptive to the pool size
-N_DONOR_SAMPLE        = _env_int_or_none("STARR_N_DONOR_SAMPLE", 300_000)
-ALLOW_TEXTURE_FALLBACK = os.environ.get("STARR_ALLOW_TEXTURE_FALLBACK", "0").strip().lower() in ("1", "true", "yes")
-MAX_DONOR_REUSE       = _env_int("STARR_MAX_DONOR_REUSE", 1)
 
-# Covariates to EXCLUDE from VALUE-based matching (prefilter + Mahalanobis + SMD).
-#
-# precip_mm_yr: in GS Annex 1 Table A.3 Precipitation (MAP) is mandatory but
-# its tolerance is "Same Isohyet / Ecoregion" — i.e. a CATEGORICAL zone
-# constraint, NOT a value caliper (±mm). It must therefore be satisfied upstream,
-# not as a continuous covariate: the donor pool is already clipped to the
-# project's ECOREGION in GEE (rawDonorSearchGeom = buffer ∩ ecoregion), so the
-# "same ecoregion" requirement is met by construction.
-# Using it as a continuous value was wrong (and it decimated the pool: e.g. Muraca_Caia
-# 938k → 79k, -92%). If the "same isohyet" stringency is needed, add a
-# categorical match on rainfall bands (isohyets), not a tight caliper.
-# Set [] to (re)use all value-based covariates.
-EXCLUDE_COVARIATES_FROM_MATCHING = ["precip_mm_yr"]
+def _env_flag(name, default=False):
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return bool(default)
+    return str(v).strip().lower() in ("1", "true", "yes")
 
-# Output subfolder of this step — EDITABLE FROM THE NOTEBOOK (s02.STEP_DIRNAME).
-# The OUTPUTS_DIRNAME/<RUN_ID> level is inherited from the Step 01 path
-# (out_dir = base_dirs[0].parent / STEP_DIRNAME).
+
+_UNSET = object()
+
+# None → value taken from the pre-registered specification.
+K_NEIGHBOURS          = _env_int("STARR_K_NEIGHBOURS", None)
+KNN_QUERY_CANDIDATES  = _env_int("STARR_KNN_QUERY_CANDIDATES", None)
+N_DONOR_SAMPLE        = _env_int_or_none("STARR_N_DONOR_SAMPLE", _UNSET)
+DIAGNOSTIC_RUN        = _env_flag("STARR_DIAGNOSTIC_RUN", False)
+SPEC_PATH             = os.environ.get("STARR_SPEC_PATH") or None
+REGISTERED_SPEC_PATH  = os.environ.get("STARR_REGISTERED_SPEC") or None
+
 STEP_DIRNAME = "02_matching"
+MATCH_BATCH_SIZE = 4096
 
-# ── BATCH KNN (RAM FIX) ───────────────────────────────────────────────
-# zp_w is NEVER precomputed for all project pixels.
-# Scaling+whitening happens on-the-fly for each batch.
-# Memory per batch: KNN_BATCH_SIZE × n_cov × 8 bytes (e.g. 4096 × 20 × 8 = 640 KB)
-# instead of 106K × n_cov × 8 = 17 MB kept permanently in RAM.
-KNN_BATCH_SIZE        = 4096  # project pixels per KNN query (whitened on-the-fly)
-KNN_N_JOBS            = _env_int("STARR_KNN_N_JOBS", -1)
-KNN_LEAF_SIZE         = 60
-SCALER_FIT_MAX_ROWS   = 60_000   # sample for the StandardScaler fit (proj+donor mix)
-COV_FIT_MAX_ROWS      = 40_000   # sample for LedoitWolf (proj+donor mix)
+# Physically invalid / nodata values (not a matching choice: data cleaning).
+DROP_INVALID_COVARIATES = _env_flag("STARR_DROP_INVALID_COVARIATES", True)
+MIN_VALID_SOC = float(os.environ.get("STARR_MIN_VALID_SOC", "0.0") or 0.0)
 
-# ── FIXED (GS STARR Annex 1 Table A.3) ───────────────────────────────
+# Table 11 mandatory columns.
+MANDATORY_COLUMNS = ["WRB2_CODE", "elevation", "slope_deg", "precip_mm_yr"]
 
-SMD_THRESHOLD                     = 0.1
-RIDGE_REG                         = 1e-6
-CALIPER_SOC_FRAC_OF_PROJECT_MEAN  = 0.10
-CALIPER_NDVI_T0_FRAC_OF_PROJECT_MEAN = 0.10
-CALIPER_ELEVATION_M               = 200.0   # methodological maximum (GS Table A.3)
-CALIPER_SLOPE_DEG                 = 10.0
-CALIPER_ROADS_KM                  = 1.0
-
-# ADAPTIVE elevation caliper. On an almost flat PA (little elevation
-# variability) the ±200 m does not constrain anything → elevation stays unbalanced
-# (high SMD). If active, the effective caliper =
-#   clip(CALIPER_ELEVATION_SD_MULT × sd_elevation_PA,
-#        CALIPER_ELEVATION_MIN_M, CALIPER_ELEVATION_M)
-# → tighter (more conservative) for flat PAs, unchanged (=200 m) for PAs
-# with strong relief. Tightening is always allowed (more conservative than the GS max).
-CALIPER_ELEVATION_ADAPTIVE        = False   # False → fixed caliper ±CALIPER_ELEVATION_M (200 m, GS Table A.3 value)
-CALIPER_ELEVATION_SD_MULT         = 4.0
-CALIPER_ELEVATION_MIN_M           = 5.0
-
-# Removal of rows with physically invalid / nodata covariates before
-# matching: SOC_g_kg <= MIN_VALID_SOC (0 = nodata HWSD/SoilGrids; SOC here
-# is in t/ha) and NDVI_t0 outside [-1, 1]. Protects the pool from spurious values
-# (e.g. SOC=0 that was entering the donor).
-DROP_INVALID_COVARIATES           = os.environ.get("STARR_DROP_INVALID_COVARIATES", "1").strip().lower() in ("1", "true", "yes")
-MIN_VALID_SOC                     = float(os.environ.get("STARR_MIN_VALID_SOC", "0.0") or 0.0)
-
-# ── MANDATORY HARD CALIPERS (GS STARR Annex 1 Table A.3) ─────────────
-# B1 fix: these columns MUST exist in proj_df and donor_df.
-# If even a single band is missing, Step 02 stops with an explicit error
-# (no longer a silent skip). Set to False only with justification
-# documented in the PDD for a specific caliper absent in the dataset.
-REQUIRE_MANDATORY_CALIPERS = True
-MANDATORY_CALIPER_COLUMNS = [
-    "WRB2_CODE",      # → texture_class (exact match)
-    "SOC_g_kg",       # ±10% PA mean
-    "NDVI_t0",        # ±10% PA mean
-    "elevation",      # ±200 m
-    "slope_deg",      # ±10°
-    "dist_roads_km",  # ±1 km
-]
-
-TENURE_COLUMN_CANDIDATES = [
-    "tenure_status", "Tenure", "TENURE", "legal_status", "LegalStatus", "LEGAL_STATUS"
-]
+TENURE_COLUMN_CANDIDATES = ["tenure", "tenure_status", "Tenure", "TENURE",
+                            "legal_status", "LegalStatus", "LEGAL_STATUS"]
+ECOREGION_COLUMN_CANDIDATES = ["ecoregion", "ECO_ID", "eco_id", "ECO_NAME", "eco_name"]
+WOODY_COLUMN_CANDIDATES = ["woody_class", "woody_cover_class", "lc_woody_class", "woody_type"]
 
 # ── WRB2_CODE → soil texture (HWSD2 v2.0 legend) ─────────────────────
-# REALIGNED to the REAL HWSD2 numbering (table D_WRB2code of the
-# HWSD2.mdb database) and to the DOMINANT USDA texture per soil group,
-# derived data-driven from HWSD2_SMU.TEXTURE_USDA (dominant weighted by SHARE
-# over the 29,539 components of the database).
-#
-# Replaces the previous 1–30 table which did NOT follow the HWSD2
-# numbering: e.g. the old code 12 was "loam" but in HWSD2 the 12 = Glaciers;
-# the 16 was "clay_loam" but it is Islands (non-soils). The texture caliper was
-# therefore systematically wrong for HWSD2 data.
-#
-# USDA classes(13) → 5 STARR buckets:
-#   clay        ← Clay heavy, Silty clay, Clay light, Sandy clay   {1,2,3,8}
-#   clay_loam   ← Silty clay loam, Clay loam, Sandy clay loam      {4,5,10}
-#   loam        ← Silt, Silt loam, Loam                            {6,7,9}
-#   sandy_loam  ← Sandy loam, Loamy sand                           {11,12}
-#   sand        ← Sand                                             {13}
-#
-# Non-soil codes (12 Glaciers, 16 Islands, 34 Open Water, 35 No Data) and
-# Technosols (31, lacking texture data in HWSD2) are NOT mapped → the
-# corresponding pixels are discarded in Step 02 (with a diagnostic warning).
+# Dominant USDA texture per soil group (data-driven from HWSD2_SMU.TEXTURE_USDA),
+# grouped into 5 classes:
+#   clay        ← Clay heavy, Silty clay, Clay light, Sandy clay
+#   clay_loam   ← Silty clay loam, Clay loam, Sandy clay loam
+#   loam        ← Silt, Silt loam, Loam
+#   sandy_loam  ← Sandy loam, Loamy sand
+#   sand        ← Sand
+# Non-soils (12, 16, 34, 35) and Technosols (31) are not mapped → discarded.
 WRB_TO_TEXTURE = {
-    1:"sandy_loam",   # Acrisols
-    2:"loam",         # Alisols
-    3:"loam",         # Andosols
-    4:"sandy_loam",   # Arenosols
-    5:"loam",         # Anthrosols
-    6:"loam",         # Chernozems
-    7:"loam",         # Calcisols
-    8:"clay_loam",    # Cambisols
-    9:"loam",         # Cryosols
-    10:"loam",        # Fluvisols
-    11:"clay",        # Ferralsols
-    13:"clay_loam",   # Gleysols
-    14:"loam",        # Gypsisols
-    15:"clay_loam",   # Histosols
-    17:"loam",        # Kastanozems
-    18:"loam",        # Leptosols
-    19:"loam",        # Luvisols
-    20:"sandy_loam",  # Lixisols
-    21:"clay",        # Nitisols
-    22:"loam",        # Phaeozems
-    23:"loam",        # Planosols
-    24:"sandy_loam",  # Plinthosols
-    25:"sandy_loam",  # Podzols
-    26:"sandy_loam",  # Regosols
-    27:"loam",        # Retisols
-    28:"loam",        # Solonchaks
-    29:"loam",        # Solonetz
-    30:"loam",        # Stagnosols
-    32:"loam",        # Umbrisols
-    33:"clay",        # Vertisols
+    1: "sandy_loam",   # Acrisols
+    2: "loam",         # Alisols
+    3: "loam",         # Andosols
+    4: "sandy_loam",   # Arenosols
+    5: "loam",         # Anthrosols
+    6: "loam",         # Chernozems
+    7: "loam",         # Calcisols
+    8: "clay_loam",    # Cambisols
+    9: "loam",         # Cryosols
+    10: "loam",        # Fluvisols
+    11: "clay",        # Ferralsols
+    13: "clay_loam",   # Gleysols
+    14: "loam",        # Gypsisols
+    15: "clay_loam",   # Histosols
+    17: "loam",        # Kastanozems
+    18: "loam",        # Leptosols
+    19: "loam",        # Luvisols
+    20: "sandy_loam",  # Lixisols
+    21: "clay",        # Nitisols
+    22: "loam",        # Phaeozems
+    23: "loam",        # Planosols
+    24: "sandy_loam",  # Plinthosols
+    25: "sandy_loam",  # Podzols
+    26: "sandy_loam",  # Regosols
+    27: "loam",        # Retisols
+    28: "loam",        # Solonchaks
+    29: "loam",        # Solonetz
+    30: "loam",        # Stagnosols
+    32: "loam",        # Umbrisols
+    33: "clay",        # Vertisols
 }
 
-# HWSD2 codes discarded ON PURPOSE from the donor pool (not an error):
-#   - non-soils: 12 Glaciers, 16 Islands, 34 Open Water, 35 No Data
-#   - anthropic: 31 Technosols (not a natural analogue, and lacking texture in HWSD2)
-# If they appear in the donor they are removed in Step 02; the diagnostics flags them
-# as "excluded (expected)" and NOT as codes to add to WRB_TO_TEXTURE.
 WRB_NONDONOR_CODES = {
     12: "Glaciers", 16: "Islands", 31: "Technosols(anthropic)",
     34: "OpenWater", 35: "NoData",
-}
-
-TEXTURE_FALLBACK = {
-    "sand":      ["sand","sandy_loam","loam","clay_loam","clay"],
-    "sandy_loam":["sandy_loam","sand","loam","clay_loam","clay"],
-    "loam":      ["loam","sandy_loam","clay_loam","sand","clay"],
-    "clay_loam": ["clay_loam","loam","clay","sandy_loam","sand"],
-    "clay":      ["clay","clay_loam","loam","sandy_loam","sand"],
 }
 
 
@@ -286,32 +228,23 @@ def assign_texture(df):
         raise ValueError("WRB2_CODE missing. Check GEE raster Step 01.")
     df["texture_class"] = df["WRB2_CODE"].apply(wrb_to_texture)
     before = len(df)
-    # Diagnostics: which WRB2_CODE remain unmapped in WRB_TO_TEXTURE
-    # (→ discarded). Serves to immediately highlight missing codes (e.g. 33) instead
-    # of letting the error propagate downstream as "Donor empty after prefilter".
     unmapped = df.loc[df["texture_class"].isna(), "WRB2_CODE"]
     df = df[df["texture_class"].notna()].reset_index(drop=True)
     print(f"    WRB filter: {before:,} → {len(df):,} valid px")
     if len(unmapped) > 0:
         vc = unmapped.round().astype("Int64").value_counts().sort_values(ascending=False)
         frac = len(unmapped) / max(before, 1) * 100
-        # Separate the codes excluded on purpose (non-soils + Technosols) from those
-        # truly unexpected (which would deserve to be mapped).
-        known = [(c, n) for c, n in vc.items() if int(c) in WRB_NONDONOR_CODES]
-        other = [(c, n) for c, n in vc.items() if int(c) not in WRB_NONDONOR_CODES]
+        known = [(c, n) for c, n in vc.items() if pd.notna(c) and int(c) in WRB_NONDONOR_CODES]
+        other = [(c, n) for c, n in vc.items() if pd.isna(c) or int(c) not in WRB_NONDONOR_CODES]
         if known:
-            kk = ", ".join(f"{WRB_NONDONOR_CODES[int(c)]}(code{int(c)})×{int(n):,}"
-                           for c, n in known)
+            kk = ", ".join(f"{WRB_NONDONOR_CODES[int(c)]}(code{int(c)})×{int(n):,}" for c, n in known)
             print(f"    WRB2_CODE non-donor excluded (expected, {frac:.2f}%): {kk}")
         if other:
-            oo = ", ".join(f"code{int(c)}×{int(n):,}" for c, n in other)
+            oo = ", ".join(f"code{c}×{int(n):,}" for c, n in other)
             print(f"    ⚠ UNEXPECTED WRB2_CODE not mapped: {oo}")
             print(f"      → if they are real soils, add them to WRB_TO_TEXTURE.")
     if len(df) == 0:
-        raise RuntimeError(
-            "No valid pixel after WRB filter: all WRB2_CODE are outside "
-            "WRB_TO_TEXTURE. See the unmapped codes listed above and "
-            "add them to the WRB_TO_TEXTURE table.")
+        raise RuntimeError("No valid pixel after WRB filter: see the unmapped codes above.")
     return df
 
 
@@ -322,636 +255,382 @@ def check_cols(df, cols, name):
 
 
 def drop_invalid_covariate_rows(df, name, verbose=True):
-    """Removes rows with physically impossible / nodata covariates.
-
-    - SOC_g_kg <= MIN_VALID_SOC  (0 = nodata; SOC is in t/ha)
-    - NDVI_t0 outside [-1, 1]
-
-    Protects the pool from spurious values (e.g. SOC=0 that was polluting the donor).
-    """
+    """Removes rows with physically impossible / nodata covariates
+    (SOC <= MIN_VALID_SOC = HWSD/SoilGrids nodata; NDVI outside [-1, 1])."""
     if not DROP_INVALID_COVARIATES:
         return df
-    n0   = len(df)
+    n0 = len(df)
     keep = pd.Series(True, index=df.index)
     if "SOC_g_kg" in df.columns:
         keep &= (df["SOC_g_kg"] > MIN_VALID_SOC)
-    if "NDVI_t0" in df.columns:
-        keep &= df["NDVI_t0"].between(-1.0, 1.0)
-    out   = df[keep].reset_index(drop=True)
-    n_rem = n0 - len(out)
-    if verbose and n_rem > 0:
-        print(f"    Outlier/nodata {name}: {n_rem:,} rows removed "
-              f"(SOC<=0 or NDVI outside [-1,1]) → {len(out):,}")
+    for c in [c for c in df.columns if str(c).startswith("NDVI_") and c != "NDVI_slope_5yr"]:
+        keep &= df[c].between(-1.0, 1.0) | df[c].isna()
+    out = df[keep].reset_index(drop=True)
+    if verbose and n0 - len(out) > 0:
+        print(f"    Outlier/nodata {name}: {n0 - len(out):,} rows removed → {len(out):,}")
     return out
 
 
-def detect_ndvi_year_cols(columns):
+def detect_ndvi_year_cols(columns, prefix="NDVI_"):
     import re
-    return sorted([c for c in columns if re.match(r"^NDVI_\d{4}$", str(c))])
+    pat = re.compile(r"^" + re.escape(prefix) + r"(\d{4})$")
+    return sorted([c for c in columns if pat.match(str(c))])
 
 
-def detect_tenure_col(proj_df, donor_df):
-    for c in TENURE_COLUMN_CANDIDATES:
+def detect_col(proj_df, donor_df, candidates):
+    for c in candidates:
         if c in proj_df.columns and c in donor_df.columns:
             return c
     return None
 
 
-# ── PREFILTER (wide) ──────────────────────────────────────────────────
-
-def auto_prefilter_donor(proj_df, donor_df, cont_covs):
-    """Wide filter on the donor (±20% of the range). The exact calipers come afterwards."""
-    out = donor_df.copy()
-    for col in cont_covs:
-        if col not in proj_df.columns or col not in out.columns:
-            continue
-        q01 = proj_df[col].quantile(0.01)
-        q99 = proj_df[col].quantile(0.99)
-        rng = q99 - q01
-        if not np.isfinite(rng):
-            continue
-        buf = max(rng * 0.20, 1e-6)
-        lo, hi = q01 - buf, q99 + buf
-        before = len(out)
-        out = out[(out[col] >= lo) & (out[col] <= hi)]
-        print(f"    Prefilter {col:18s}: [{lo:.3f}, {hi:.3f}] {before:,} → {len(out):,}")
-        if len(out) == 0:
-            raise RuntimeError(f"Donor empty after prefilter '{col}'.")
-    return out.reset_index(drop=True)
-
-
-def build_plain_mahalanobis(z_sample, cont_covs):
-    """
-    Plain Mahalanobis: Sigma^-1 via LedoitWolf on a sample.
-
-    METH FIX: removed the RF weights (methodologically incorrect for GS STARR).
-    The metric is the plain D(i,j) = sqrt((Xi-Xj)' Sigma^-1 (Xi-Xj)).
-
-    RAM FIX: accepts only a sample (z_sample, at most COV_FIT_MAX_ROWS rows),
-    not the entire z_proj+z_donor array (which would be 406K rows in RAM).
-
-    Returns (metric=Sigma^-1+ridge, cov_orig=Sigma).
-    """
-    n_cov = len(cont_covs)
-    lw = LedoitWolf(assume_centered=False)
-    lw.fit(z_sample.astype(np.float64))
-    cov    = lw.covariance_ + RIDGE_REG * np.eye(n_cov)
-    metric = np.linalg.inv(cov) + RIDGE_REG * np.eye(n_cov)
-    return metric, lw.covariance_
-
-
-# ── CONDITIONAL GC ───────────────────────────────────────────────────
-
-try:
-    import psutil as _psutil; _PSUTIL = True
-except ImportError:
-    _PSUTIL = False
-
-_GC_RAM_TRESH = 0.82
-
-def _gc(force=False):
-    """GC only if RAM > threshold or force=True. Avoids overhead in the hot loop."""
-    if force: gc.collect(); return
-    if _PSUTIL and _psutil.virtual_memory().percent / 100.0 > _GC_RAM_TRESH:
-        gc.collect()
-
-
-def adaptive_k(n_donor_pool, base_k=KNN_QUERY_CANDIDATES):
-    """Adaptive candidates: if the pool is small, query everything."""
-    return max(K_NEIGHBOURS, min(base_k, int(n_donor_pool * 0.95), n_donor_pool))
-
-
-def build_whitening_matrix(metric):
-    """Cholesky L t.c. Mahal(a,b)² = ||aL - bL||² (whitened Euclidean)."""
-    eig = np.linalg.eigvalsh(metric)
-    if eig.min() < 1e-10:
-        metric = metric + (abs(eig.min()) + 1e-8) * np.eye(metric.shape[0])
-    return scipy_cholesky(metric, lower=True)
-
-
-# ── PRE-CACHING NUMPY ARRAYS FOR DONOR ───────────────────────────────
-
-def _build_donor_arrays(donor_df, cont_covs, tenure_col, ctx):
-    """
-    Pre-extracts the relevant columns from donor_df as numpy arrays.
-    This avoids the pandas iloc call for each candidate during
-    the caliper check (it was the main bottleneck).
-    """
-    arr = {}
-    arr["texture_class"] = donor_df["texture_class"].values.astype(str)
-
-    if tenure_col and tenure_col in donor_df.columns:
-        arr["tenure"] = donor_df[tenure_col].values.astype(str)
-    else:
-        arr["tenure"] = None
-
-    for col in ["SOC_g_kg", "NDVI_t0", "elevation", "slope_deg", "dist_roads_km",
-                "clay_pct", "precip_mm_yr"]:
-        if col in donor_df.columns:
-            arr[col] = donor_df[col].values.astype(float)
-        else:
-            arr[col] = None
-
-    # Precompute the tolerance context
-    arr["ctx"] = ctx
-    return arr
-
-
-# ── VECTORIZED CALIPER CHECK ─────────────────────────────────────────
-
-def _check_calipers_vectorized(proj_row, cand_global_idx, donor_arr, ctx, tenure_col):
-    """
-    Checks the calipers on ALL candidates in a single numpy pass.
-
-    Input:
-      proj_row:        Series (pandas row of the project pixel)
-      cand_global_idx: int array, global indices in donor_df of the KNN candidates
-      donor_arr:       dict of numpy arrays pre-extracted from donor_df
-
-    Returns:
-      passes: bool array of length len(cand_global_idx)
-      n_rejected: int, number of rejected candidates
-    """
-    n      = len(cand_global_idx)
-    passes = np.ones(n, dtype=bool)
-
-    # 1. Exact texture
-    proj_tex = str(proj_row.get("texture_class", ""))
-    passes  &= (donor_arr["texture_class"][cand_global_idx] == proj_tex)
-
-    # 2. Exact tenure (if available)
-    if donor_arr["tenure"] is not None and tenure_col:
-        proj_ten = str(proj_row.get(tenure_col, ""))
-        passes  &= (donor_arr["tenure"][cand_global_idx] == proj_ten)
-
-    # 3. SOC ±10%
-    if donor_arr["SOC_g_kg"] is not None and ctx.get("soc_tol"):
-        pv = float(proj_row.get("SOC_g_kg", np.nan))
-        if np.isfinite(pv):
-            passes &= np.abs(donor_arr["SOC_g_kg"][cand_global_idx] - pv) <= ctx["soc_tol"]
-
-    # 4. NDVI_t0 ±10%
-    if donor_arr["NDVI_t0"] is not None and ctx.get("ndvi_tol"):
-        pv = float(proj_row.get("NDVI_t0", np.nan))
-        if np.isfinite(pv):
-            passes &= np.abs(donor_arr["NDVI_t0"][cand_global_idx] - pv) <= ctx["ndvi_tol"]
-
-    # 5. Elevation (adaptive caliper: ctx["elev_tol"], default ±200 m)
-    if donor_arr["elevation"] is not None:
-        pv = float(proj_row.get("elevation", np.nan))
-        if np.isfinite(pv):
-            _elev_tol = ctx.get("elev_tol", CALIPER_ELEVATION_M)
-            passes &= np.abs(donor_arr["elevation"][cand_global_idx] - pv) <= _elev_tol
-
-    # 6. Slope ±10°
-    if donor_arr["slope_deg"] is not None:
-        pv = float(proj_row.get("slope_deg", np.nan))
-        if np.isfinite(pv):
-            passes &= np.abs(donor_arr["slope_deg"][cand_global_idx] - pv) <= CALIPER_SLOPE_DEG
-
-    # 7. Roads ±1 km
-    if donor_arr["dist_roads_km"] is not None:
-        pv = float(proj_row.get("dist_roads_km", np.nan))
-        if np.isfinite(pv):
-            passes &= np.abs(donor_arr["dist_roads_km"][cand_global_idx] - pv) <= CALIPER_ROADS_KM
-
-    n_rejected = int((~passes).sum())
-    return passes, n_rejected
-
-
-# ── MATCHING ─────────────────────────────────────────────────────────
-
-def validate_mandatory_calipers(proj_df, donor_df):
-    """
-    B1 fix: explicit fail if a mandatory caliper band is missing.
-
-    Checks that every column in MANDATORY_CALIPER_COLUMNS is present in
-    BOTH proj_df and donor_df. Without these bands the corresponding caliper
-    would be silently skipped and the match would pass on fewer constraints than
-    Annex 1 Table A.3 requires.
-    """
-    if not REQUIRE_MANDATORY_CALIPERS:
-        return
-    def _ok(df, c):
-        # WRB2_CODE may already have been converted to texture_class.
-        if c == "WRB2_CODE":
-            return ("WRB2_CODE" in df.columns) or ("texture_class" in df.columns)
-        return c in df.columns
-    missing_proj  = [c for c in MANDATORY_CALIPER_COLUMNS if not _ok(proj_df, c)]
-    missing_donor = [c for c in MANDATORY_CALIPER_COLUMNS if not _ok(donor_df, c)]
-    if missing_proj or missing_donor:
-        raise RuntimeError(
-            "STEP 02 blocked: mandatory caliper bands missing "
-            "(GS STARR Annex 1 Table A.3).\n"
-            f"  Missing in project_df : {missing_proj}\n"
-            f"  Missing in donor_df   : {missing_donor}\n"
-            "These columns are required for the hard calipers. Export them from GEE "
-            "in Step 01, or (only with justification documented in the PDD) "
-            "remove the band from MANDATORY_CALIPER_COLUMNS or set "
-            "REQUIRE_MANDATORY_CALIPERS=False.\n"
-            "NB: NDVI_t0 in particular is NOT generated by Step 01: it must be "
-            "exported directly from the GEE raster."
-        )
-
-
 def stratified_donor_cap(donor_df, sample_n, strat_col="texture_class", seed=42):
-    """
-    B2 fix: donor cap STRATIFIED by texture (not a random sample).
-
-    Keeps the proportion of each texture group in the sample, so that rare
-    textures are not underrepresented. If strat_col is missing, falls back to a
-    random sample (with warning).
-    """
+    """Seeded donor cap stratified by texture (pre-registered, reproducible)."""
     n_total = len(donor_df)
     if sample_n is None or n_total <= int(sample_n):
         return donor_df.reset_index(drop=True)
     sample_n = int(sample_n)
-
     if strat_col not in donor_df.columns:
-        print(f"    WARN: '{strat_col}' absent — random donor cap (not stratified).")
         return donor_df.sample(sample_n, random_state=seed).reset_index(drop=True)
-
     rng = np.random.default_rng(seed)
     frac = sample_n / n_total
     parts = []
-    for _, grp in donor_df.groupby(strat_col, sort=False):
-        # at least 1 row per non-empty group; round down elsewhere
-        n_grp = max(1, int(round(len(grp) * frac)))
-        n_grp = min(n_grp, len(grp))
+    for _, grp in donor_df.groupby(strat_col, sort=True):
+        n_grp = min(len(grp), max(1, int(round(len(grp) * frac))))
         idx = rng.choice(grp.index.to_numpy(), size=n_grp, replace=False)
-        parts.append(donor_df.loc[idx])
+        parts.append(donor_df.loc[np.sort(idx)])
     out = pd.concat(parts).reset_index(drop=True)
-    # rebalance if rounding exceeded/missed the target
     if len(out) > sample_n:
         out = out.sample(sample_n, random_state=seed).reset_index(drop=True)
-    print(f"    STRATIFIED donor cap by {strat_col}: "
-          f"{n_total:,} → {len(out):,} (target {sample_n:,})")
+    print(f"    Stratified donor cap by {strat_col}: {n_total:,} → {len(out):,} (seed {seed})")
     return out
 
 
-def run_matching(proj_df, donor_df, weights_dict, cont_covs, meta):
-    """
-    Matching stratified by WRB2 texture with vectorized hard calipers.
+# ── SPECIFICATION ────────────────────────────────────────────────────
 
-    The KNN logic is adapted from the QGIS PlotMatcherAlgorithm:
-      - same Mahalanobis metric (VI = weighted Σ^-1)
-      - but uses whitening + ball_tree instead of brute-force cdist
-        (cdist is O(n*m) and does not scale beyond 50k donor pixels)
-      - the hard calipers are applied vectorially on the KNN candidates
-        instead of a Python loop per candidate (bottleneck eliminated)
-    """
-    # B1: explicit fail on missing caliper bands BEFORE any computation.
-    validate_mandatory_calipers(proj_df, donor_df)
+def resolve_spec(spec_path=None):
+    """Pre-registered spec + documented runtime overrides (env/notebook)."""
+    spec = prereg.load_spec(spec_path or SPEC_PATH)
+    m = spec["matching"]
+    if K_NEIGHBOURS is not None:
+        m["ratio_k"] = int(K_NEIGHBOURS)
+    if KNN_QUERY_CANDIDATES is not None:
+        m["candidate_window"] = int(KNN_QUERY_CANDIDATES)
+    if N_DONOR_SAMPLE is not _UNSET:
+        spec["donor_pool"]["donor_cap_n"] = (None if N_DONOR_SAMPLE is None else int(N_DONOR_SAMPLE))
+    if int(m["ratio_k"]) < 1:
+        raise ValueError("matching.ratio_k must be >= 1")
+    if m.get("texture_fallback_allowed"):
+        raise ValueError("Table 11: soil texture class shall match. texture_fallback_allowed must be False.")
+    return spec
 
-    # B2: donor cap stratified by texture (it was a random sample).
-    if N_DONOR_SAMPLE is not None and len(donor_df) > int(N_DONOR_SAMPLE):
-        donor_df = stratified_donor_cap(donor_df, N_DONOR_SAMPLE, strat_col="texture_class")
 
-    check_cols(proj_df,  cont_covs + ["lon", "lat", "texture_class"], "project_df")
-    check_cols(donor_df, cont_covs + ["lon", "lat", "texture_class"], "donor_df")
+# ── PROPENSITY SCORE ─────────────────────────────────────────────────
 
-    # Caliper context — columns now guaranteed present (validate_mandatory_calipers)
-    tenure_col = detect_tenure_col(proj_df, donor_df)
-    ctx = {"tenure_col": tenure_col}
-    _soc_mean = float(proj_df["SOC_g_kg"].mean()) if "SOC_g_kg" in proj_df.columns else np.nan
-    _ndvi_mean = float(proj_df["NDVI_t0"].mean()) if "NDVI_t0" in proj_df.columns else np.nan
-    if not np.isfinite(_soc_mean) or not np.isfinite(_ndvi_mean):
-        raise RuntimeError(
-            "Caliper tolerance not computable: PA mean NaN for "
-            f"SOC_g_kg ({_soc_mean}) or NDVI_t0 ({_ndvi_mean}). "
-            "The caliper bands are present but have no valid values in the PA."
-        )
-    ctx["soc_tol"]  = max(abs(_soc_mean)  * CALIPER_SOC_FRAC_OF_PROJECT_MEAN, 1e-9)
-    ctx["ndvi_tol"] = max(abs(_ndvi_mean) * CALIPER_NDVI_T0_FRAC_OF_PROJECT_MEAN, 1e-9)
+def fit_propensity(proj_df, donor_df, covs, spec):
+    """Logistic PS model on z-scored covariates. Returns logits and model info."""
+    Xp = proj_df[covs].to_numpy(dtype=np.float64)
+    Xd = donor_df[covs].to_numpy(dtype=np.float64)
+    X = np.vstack([Xp, Xd])
+    mu = X.mean(axis=0)
+    sd = X.std(axis=0)
+    sd[sd <= 0] = 1.0
+    Z = (X - mu) / sd
+    y = np.concatenate([np.ones(len(Xp)), np.zeros(len(Xd))])
+    beta, info = prereg.fit_logistic_irls(Z, y, ridge=float(spec["matching"]["ps_ridge_lambda"]))
+    logit = prereg.logistic_linear_predictor(Z, beta)
+    lp, ld = logit[:len(Xp)], logit[len(Xp):]
+    coef = pd.DataFrame({
+        "term": ["intercept"] + list(covs),
+        "coef_standardised": beta,
+        "covariate_mean": [np.nan] + list(mu),
+        "covariate_sd": [np.nan] + list(sd),
+    })
+    info.update({"n_activity": int(len(Xp)), "n_donor": int(len(Xd)),
+                 "covariates": list(covs)})
+    return lp, ld, coef, info
 
-    # Elevation caliper adaptive to the PA's elevation variability.
-    _elev_std = float(proj_df["elevation"].std()) if "elevation" in proj_df.columns else np.nan
-    if CALIPER_ELEVATION_ADAPTIVE and np.isfinite(_elev_std) and _elev_std > 0:
-        ctx["elev_tol"] = float(np.clip(CALIPER_ELEVATION_SD_MULT * _elev_std,
-                                        CALIPER_ELEVATION_MIN_M, CALIPER_ELEVATION_M))
-    else:
-        ctx["elev_tol"] = CALIPER_ELEVATION_M
 
-    print("    Active hard calipers (all mandatory present):")
-    print(f"      exact texture : YES")
-    print(f"      exact tenure  : {'YES ('+tenure_col+')' if tenure_col else 'N/A (optional)'}")
-    print(f"      SOC           : ±{ctx['soc_tol']:.4f}")
-    print(f"      NDVI_t0       : ±{ctx['ndvi_tol']:.4f}")
-    print(f"      elevation     : ±{ctx['elev_tol']:.1f} m"
-          + (f"  (adaptive: sd_PA={_elev_std:.1f} m × {CALIPER_ELEVATION_SD_MULT:.0f}, "
-             f"max {CALIPER_ELEVATION_M:.0f})"
-             if CALIPER_ELEVATION_ADAPTIVE and np.isfinite(_elev_std) else ""))
-    print(f"      slope         : ±{CALIPER_SLOPE_DEG:.0f}°")
-    print(f"      dist_roads    : ±{CALIPER_ROADS_KM:.1f} km")
+def resolve_caliper(lp, ld, spec):
+    m = spec["matching"]
+    if m.get("caliper_value") is not None:
+        return float(m["caliper_value"]), "fixed_value_from_spec"
+    pooled_sd = float(np.std(np.concatenate([lp, ld])))
+    return float(m["caliper_sd_multiple"]) * pooled_sd, (
+        f"{m['caliper_sd_multiple']} x SD(logit PS) = {m['caliper_sd_multiple']} x {pooled_sd:.6f}")
 
-    # ── SCALING + WHITENING + KNN BATCH (RAM FIX) ───────────────────────
-    #
-    # PROBLEM (OOM with 106K project pixels):
-    #   z_all = scaler.fit_transform(pd.concat([proj, donor]))  -> 406K x n_cov RAM
-    #   zp_w  = z_proj @ L                                      -> 106K x n_cov permanent
-    #   knn.kneighbors(zp_w[proj_idx]) on all 106K             -> (106K x 300) x 16 bytes = 508 MB output
-    #
-    # FIX: zp_w is NEVER precomputed for all project pixels.
-    # Scale + whitening are applied on-the-fly for KNN_BATCH_SIZE pixels at a time.
-    # RAM per batch: 4096 x n_cov x 8 = 640 KB instead of 17 MB in permanent RAM.
 
-    rng   = np.random.default_rng(42)
-    n_cov = len(cont_covs)
+# ── MATCHING ─────────────────────────────────────────────────────────
 
-    # 1. Fit scaler on a sample (no full proj+donor concat in RAM)
-    n_p_s = min(len(proj_df),  SCALER_FIT_MAX_ROWS // 2)
-    n_d_s = min(len(donor_df), SCALER_FIT_MAX_ROWS // 2)
-    Xp_s  = proj_df.iloc[rng.choice(len(proj_df),  n_p_s, replace=False)][cont_covs].to_numpy(dtype=np.float64)
-    Xd_s  = donor_df.iloc[rng.choice(len(donor_df), n_d_s, replace=False)][cont_covs].to_numpy(dtype=np.float64)
-    scaler = StandardScaler()
-    scaler.fit(np.vstack([Xp_s, Xd_s]))
+def _strata_key(df, cols):
+    if not cols:
+        return pd.Series(["all"] * len(df), index=df.index)
+    return df[cols].astype(str).agg("|".join, axis=1)
 
-    # 2. LedoitWolf on the scaled sample (no full proj+donor concat)
-    z_samp = np.vstack([scaler.transform(Xp_s), scaler.transform(Xd_s)]).astype(np.float64)
-    del Xp_s, Xd_s
-    metric, cov_orig = build_plain_mahalanobis(z_samp, cont_covs)
-    del z_samp
-    L = build_whitening_matrix(metric).astype(np.float64)
 
-    # 3. Transform + whiten the WHOLE donor (needed for the KNN index)
-    #    Max 300K x n_cov x 8 = 48 MB — acceptable
-    Xd_full = donor_df[cont_covs].to_numpy(dtype=np.float64)
-    zdw     = (scaler.transform(Xd_full) @ L).astype(np.float64)
-    del Xd_full
-    gc.collect()
+def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
+    """Nearest-neighbour matching on the logit PS within exact strata, caliper and
+    Table 11 pair tolerances. Returns (pairs_df, unmatched_df, strata_df)."""
+    m = spec["matching"]
+    k = int(m["ratio_k"])
+    M = max(k, int(m["candidate_window"]))
+    replacement = bool(m["replacement"])
+    tol = m.get("pair_tolerances") or {}
+    tol_cols = [c for c in tol if c in proj_df.columns and c in donor_df.columns]
 
-    # 4. KNN is built PER-TEXTURE GROUP inside the loop below (NOT one global
-    #    index). This is the fix for the texture-starvation bug: a single global
-    #    KNN returns the k_global nearest donors across ALL textures, and the
-    #    same-texture ones are then filtered out AFTERWARDS. If the project's
-    #    texture is a minority in the donor pool, few (or zero) of those global
-    #    neighbours share the texture → the pixel is left unmatched even though
-    #    plenty of same-texture donors exist. Building the KNN on the
-    #    same-texture donor subset guarantees every project pixel receives up to
-    #    KNN_QUERY_CANDIDATES SAME-TEXTURE candidates before the hard calipers.
-    print(f"    Per-texture KNN (whitened Mahalanobis) | candidates={KNN_QUERY_CANDIDATES} "
-          f"| n_jobs={KNN_N_JOBS}")
-    print(f"    RAM FIX: zp_w on-the-fly per batch of {KNN_BATCH_SIZE} px (never 106K in memory)")
+    proj_key = _strata_key(proj_df, strata_cols).to_numpy()
+    donor_key = _strata_key(donor_df, strata_cols).to_numpy()
+    p_tol = {c: proj_df[c].to_numpy(dtype=np.float64) for c in tol_cols}
+    d_tol = {c: donor_df[c].to_numpy(dtype=np.float64) for c in tol_cols}
 
-    donor_df   = donor_df.reset_index(drop=True)
-    donor_arr  = _build_donor_arrays(donor_df, cont_covs, tenure_col, ctx)
-    donor_reuse = np.zeros(len(donor_df), dtype=np.int32)
+    pair_p, pair_d, pair_dist, pair_order = [], [], [], []
+    unmatched, strata_rows = [], []
+    rng = np.random.default_rng(int(m.get("order_seed", 42)))
+    used = np.zeros(len(donor_df), dtype=bool)
 
-    available_set = set(donor_df["texture_class"].dropna().unique())
-    print(f"    Donor texture groups: {sorted(available_set)}")
+    for key in sorted(set(proj_key)):
+        p_idx = np.where(proj_key == key)[0]
+        d_idx = np.where(donor_key == key)[0]
+        if len(d_idx) == 0:
+            unmatched += [{"proj_idx": int(i), "stratum": key, "reason": "no_donor_in_exact_stratum"} for i in p_idx]
+            strata_rows.append({"stratum": key, "activity_n": int(len(p_idx)), "donor_n": 0,
+                                "matched_activity_n": 0, "unmatched_activity_n": int(len(p_idx))})
+            continue
+        order = np.argsort(ld[d_idx], kind="mergesort")
+        d_sorted = d_idx[order]
+        s_logit = ld[d_sorted]
+        nd = len(d_sorted)
+        n_ok = 0
 
-    records, tex_rows, unmatched_rows = [], [], []
-    run_id   = meta.get("run_id", "")
-    t0_total = time.time()
+        def _candidates(pi_rows):
+            t = lp[pi_rows]
+            pos = np.searchsorted(s_logit, t)
+            offs = np.arange(-M, M)
+            raw = pos[:, None] + offs[None, :]
+            inrange = (raw >= 0) & (raw < nd)
+            cand = np.clip(raw, 0, nd - 1)
+            gidx = d_sorted[cand]
+            dist = np.abs(s_logit[cand] - t[:, None])
+            ok = inrange & (dist <= caliper)
+            for c in tol_cols:
+                ok &= np.abs(d_tol[c][gidx] - p_tol[c][pi_rows][:, None]) <= float(tol[c])
+            dist = np.where(ok, dist, np.inf)
+            return gidx, dist
 
-    for texture, proj_sub in proj_df.groupby("texture_class", sort=True):
-        proj_idx = proj_sub.index.to_numpy(dtype=np.int64)
-
-        if texture in available_set:
-            allowed, exact = [texture], True
-        elif ALLOW_TEXTURE_FALLBACK:
-            allowed = [t for t in TEXTURE_FALLBACK.get(texture, []) if t in available_set]
-            exact   = False
+        if replacement:
+            for s in range(0, len(p_idx), MATCH_BATCH_SIZE):
+                rows = p_idx[s:s + MATCH_BATCH_SIZE]
+                gidx, dist = _candidates(rows)
+                kk = min(k, dist.shape[1])
+                part = np.argpartition(dist, kk - 1, axis=1)[:, :kk]
+                pd_ = np.take_along_axis(dist, part, axis=1)
+                srt = np.argsort(pd_, axis=1, kind="mergesort")
+                part = np.take_along_axis(part, srt, axis=1)
+                pd_ = np.take_along_axis(pd_, srt, axis=1)
+                for r, pi in enumerate(rows):
+                    got = 0
+                    for j in range(kk):
+                        if np.isfinite(pd_[r, j]):
+                            pair_p.append(int(pi)); pair_d.append(int(gidx[r, part[r, j]]))
+                            pair_dist.append(float(pd_[r, j])); pair_order.append(j + 1)
+                            got += 1
+                    if got:
+                        n_ok += 1
+                    else:
+                        unmatched.append({"proj_idx": int(pi), "stratum": key,
+                                          "reason": "no_donor_within_caliper_and_table11_tolerances"})
         else:
-            allowed, exact = [], False
+            for pi in rng.permutation(p_idx):
+                gidx, dist = _candidates(np.array([pi]))
+                gidx, dist = gidx[0], dist[0]
+                dist = np.where(used[gidx], np.inf, dist)
+                sel = np.argsort(dist, kind="mergesort")[:k]
+                got = 0
+                for j, s_ in enumerate(sel):
+                    if np.isfinite(dist[s_]) and not used[gidx[s_]]:
+                        used[gidx[s_]] = True
+                        pair_p.append(int(pi)); pair_d.append(int(gidx[s_]))
+                        pair_dist.append(float(dist[s_])); pair_order.append(j + 1)
+                        got += 1
+                if got:
+                    n_ok += 1
+                else:
+                    unmatched.append({"proj_idx": int(pi), "stratum": key,
+                                      "reason": "no_available_donor_within_caliper_and_table11_tolerances"})
+        strata_rows.append({"stratum": key, "activity_n": int(len(p_idx)), "donor_n": int(nd),
+                            "matched_activity_n": int(n_ok),
+                            "unmatched_activity_n": int(len(p_idx) - n_ok)})
+        print(f"    Stratum {key:30s}: activity={len(p_idx):,} donor={nd:,} matched={n_ok:,}")
 
-        if not allowed:
-            print(f"    SKIP texture '{texture}': no donor.")
-            for pi in proj_idx:
-                unmatched_rows.append({"proj_idx": int(pi), "proj_texture": str(texture),
-                                       "reason": "no_texture_donor"})
-            continue
-
-        d_mask   = np.isin(donor_arr["texture_class"], [str(a) for a in allowed])
-        d_global = np.where(d_mask)[0]
-        if not len(d_global):
-            continue
-
-        # Per-texture KNN index: built on the SAME-TEXTURE whitened donor subset
-        # only, so every candidate returned already matches the texture caliper.
-        k_query   = min(max(K_NEIGHBOURS, KNN_QUERY_CANDIDATES), len(d_global))
-        zdw_tex   = zdw[d_global]
-        knn_tex   = NearestNeighbors(
-            n_neighbors=k_query, metric="euclidean",
-            algorithm="ball_tree", leaf_size=KNN_LEAF_SIZE, n_jobs=KNN_N_JOBS
-        )
-        knn_tex.fit(zdw_tex)
-
-        n_matched = n_unmatched = rejected_total = 0
-        dist_sum  = dist_n = 0.0
-
-        # ── BATCH LOOP: scale+whiten on-the-fly for KNN_BATCH_SIZE pixels ─────
-        for start in range(0, len(proj_idx), KNN_BATCH_SIZE):
-            batch = proj_idx[start : start + KNN_BATCH_SIZE]
-
-            # ON-THE-FLY: scale + whiten only this batch
-            # RAM: KNN_BATCH_SIZE x n_cov x 8 = 640 KB (not 17 MB)
-            Xp_b  = proj_df.loc[batch, cont_covs].to_numpy(dtype=np.float64)
-            zpw_b = (scaler.transform(Xp_b) @ L).astype(np.float64)
-            del Xp_b
-
-            # Per-texture KNN query (every candidate is already same-texture)
-            dists_t, idx_t = knn_tex.kneighbors(zpw_b)
-            del zpw_b
-
-            for row_i in range(len(batch)):
-                pi = int(batch[row_i])
-                pr = proj_df.loc[pi]
-
-                # Map local indices (into the same-texture subset) back to the
-                # global donor_df indices. No texture post-filter is needed
-                # because knn_tex was fitted on same-texture donors only.
-                cand_local  = idx_t[row_i]
-                cand_global = d_global[cand_local]
-                cand_dists  = dists_t[row_i]
-
-                if len(cand_global) == 0:
-                    n_unmatched += 1
-                    unmatched_rows.append({"proj_idx": pi, "proj_texture": str(texture),
-                                           "reason": "no_texture_compatible_in_knn"})
-                    continue
-
-                dist_sum += float(cand_dists[0]); dist_n += 1
-                passes, n_rej = _check_calipers_vectorized(pr, cand_global, donor_arr, ctx, tenure_col)
-                rejected_total += n_rej
-                passing_local = np.where(passes)[0]
-
-                if not len(passing_local):
-                    n_unmatched += 1
-                    unmatched_rows.append({"proj_idx": pi, "proj_texture": str(texture),
-                                           "reason": "no_candidate_passed_hard_calipers",
-                                           "queried_n": int(k_query)})
-                    continue
-
-                # ── K:1 SELECTION ─────────────────────────────────────────────
-                # Select up to K_NEIGHBOURS best passing donors (already ordered
-                # by ascending match distance); each becomes one reference record
-                # for this project pixel. K_NEIGHBOURS=1 → classic 1:1 matching.
-                # MAX_DONOR_REUSE is FLAGGED (reuse_exceeded) but not blocked, so
-                # a donor may serve several project pixels; Step 05 already uses
-                # the count of UNIQUE reference pixels as the effective N for the CI.
-                sel_locals = passing_local[:max(1, K_NEIGHBOURS)]
-                for knn_order, sel_local in enumerate(sel_locals, start=1):
-                    sel_local   = int(sel_local)
-                    sel_global  = int(cand_global[sel_local])
-                    sel_dist    = float(cand_dists[sel_local])
-                    reuse       = int(donor_reuse[sel_global])
-                    exceeded    = bool(reuse >= MAX_DONOR_REUSE)
-                    donor_reuse[sel_global] += 1
-
-                    dr  = donor_df.iloc[sel_global]
-                    rec = {c: dr.get(c) for c in donor_df.columns if c != "_gidx"}
-                    rec.update({
-                        "run_id":         run_id,
-                        "ref_lon":        float(dr["lon"]),
-                        "ref_lat":        float(dr["lat"]),
-                        "proj_lon":       float(pr["lon"]),
-                        "proj_lat":       float(pr["lat"]),
-                        "match_distance": sel_dist,
-                        "match_rank":     int(sel_local + 1),
-                        "match_knn_order": int(knn_order),   # 1..K_NEIGHBOURS (K:1 matching)
-                        "proj_idx":       pi,
-                        "proj_texture":   str(texture),
-                        "ref_texture":    str(dr.get("texture_class", "")),
-                        "texture_exact":  bool(exact),
-                        "reuse_exceeded": exceeded,
-                        "all_calipers_passed": True,
-                        "hard_caliper_rejected_before_selected": n_rej,
-                    })
-                    # B3 fix: propagate the donor pixel's native bounds with ref_ prefix
-                    # so Step 04 uses the real raster footprint (no centroid fallback).
-                    for _src, _dst in [
-                        ("cell_xmin", "ref_cell_xmin"), ("cell_ymin", "ref_cell_ymin"),
-                        ("cell_xmax", "ref_cell_xmax"), ("cell_ymax", "ref_cell_ymax"),
-                        ("pixel_id",  "ref_pixel_id"),
-                        ("grid_row",  "ref_grid_row"), ("grid_col",  "ref_grid_col"),
-                    ]:
-                        if _src in dr.index:
-                            rec[_dst] = dr[_src]
-                    # proj_/ref_/diff_ for EVERY matching covariate (not just the 5
-                    # mandatory ones) so the per-covariate diagnostics are self-contained.
-                    _pair_cols = list(dict.fromkeys(
-                        ["SOC_g_kg", "NDVI_t0", "elevation", "slope_deg", "dist_roads_km"]
-                        + list(cont_covs)))
-                    for c in _pair_cols:
-                        if c in pr.index and c in dr.index:
-                            rec[f"proj_{c}"] = float(pr[c])
-                            rec[f"ref_{c}"]  = float(dr[c])
-                            rec[f"diff_{c}"] = float(dr[c]) - float(pr[c])
-                    records.append(rec)
-                    n_matched += 1
-
-            del dists_t, idx_t
-            _gc()
-
-        tex_rows.append({
-            "texture": texture, "proj_n": int(len(proj_idx)),
-            "donor_n": int(len(d_global)), "k_query": k_query,
-            "exact_texture": bool(exact), "matched_n": n_matched,
-            "unmatched_n": n_unmatched,
-            "hard_caliper_rejected_total": int(rejected_total),
-            "mean_nn_dist_unfiltered": float(dist_sum / dist_n) if dist_n else np.nan,
-        })
-        elapsed = time.time() - t0_total
-        print(f"    Texture {texture:10s}: proj={len(proj_idx):,} donor={len(d_global):,} "
-              f"matched={n_matched:,} unmatched={n_unmatched:,} "
-              f"k_query={k_query} [{elapsed:.0f}s]")
-
-    matched   = pd.DataFrame(records)
-    unmatched = pd.DataFrame(unmatched_rows)
-    if not matched.empty:
-        matched = matched.sort_values("proj_idx").reset_index(drop=True)
-        matched = matched.drop(columns=["lon", "lat"], errors="ignore")
-    return matched, pd.DataFrame(tex_rows), unmatched
+    pairs = pd.DataFrame({"proj_idx": pair_p, "donor_idx": pair_d,
+                          "ps_logit_distance": pair_dist, "match_knn_order": pair_order})
+    if not pairs.empty:
+        k_i = pairs.groupby("proj_idx")["donor_idx"].transform("size")
+        pairs["match_weight"] = 1.0 / k_i.astype(float)
+    return pairs, pd.DataFrame(unmatched), pd.DataFrame(strata_rows)
 
 
-# ── VALIDATION ────────────────────────────────────────────────────────
+def build_matched_records(pairs, proj_df, donor_df, lp, ld, covs, run_id, strata_cols):
+    """One row per matched pair, donor columns as-is + proj_/ref_/diff_ columns."""
+    d = donor_df.iloc[pairs["donor_idx"].to_numpy()].reset_index(drop=True).copy()
+    p = proj_df.iloc[pairs["proj_idx"].to_numpy()].reset_index(drop=True)
+    out = d.drop(columns=["lon", "lat"], errors="ignore")
+    out["run_id"] = run_id
+    out["ref_lon"] = d["lon"].astype(float).to_numpy()
+    out["ref_lat"] = d["lat"].astype(float).to_numpy()
+    out["proj_lon"] = p["lon"].astype(float).to_numpy()
+    out["proj_lat"] = p["lat"].astype(float).to_numpy()
+    out["proj_idx"] = pairs["proj_idx"].to_numpy()
+    out["donor_idx"] = pairs["donor_idx"].to_numpy()
+    out["match_weight"] = pairs["match_weight"].to_numpy()
+    out["match_knn_order"] = pairs["match_knn_order"].to_numpy()
+    out["ps_logit_activity"] = lp[pairs["proj_idx"].to_numpy()]
+    out["ps_logit_reference"] = ld[pairs["donor_idx"].to_numpy()]
+    out["ps_logit_distance"] = pairs["ps_logit_distance"].to_numpy()
+    out["match_distance"] = out["ps_logit_distance"]          # legacy name
+    out["proj_texture"] = p["texture_class"].astype(str).to_numpy()
+    out["ref_texture"] = d["texture_class"].astype(str).to_numpy()
+    out["texture_exact"] = out["proj_texture"] == out["ref_texture"]
+    for c in strata_cols:
+        if c != "texture_class":
+            out[f"{c}_exact"] = (p[c].astype(str).to_numpy() == d[c].astype(str).to_numpy())
+    out["all_calipers_passed"] = True
+    for src, dst in [("cell_xmin", "ref_cell_xmin"), ("cell_ymin", "ref_cell_ymin"),
+                     ("cell_xmax", "ref_cell_xmax"), ("cell_ymax", "ref_cell_ymax"),
+                     ("pixel_id", "ref_pixel_id"), ("grid_row", "ref_grid_row"),
+                     ("grid_col", "ref_grid_col")]:
+        if src in d.columns:
+            out[dst] = d[src].to_numpy()
+    if "pixel_id" in p.columns:
+        out["proj_pixel_id"] = p["pixel_id"].to_numpy()
+    pair_cols = list(dict.fromkeys(["elevation", "slope_deg", "precip_mm_yr"] + list(covs)))
+    for c in pair_cols:
+        if c in p.columns and c in d.columns:
+            out[f"proj_{c}"] = p[c].astype(float).to_numpy()
+            out[f"ref_{c}"] = d[c].astype(float).to_numpy()
+            out[f"diff_{c}"] = out[f"ref_{c}"] - out[f"proj_{c}"]
+    return out
 
-def compute_smd(proj_df, ref_df, covs):
+
+def control_weights(pairs):
+    """Matching weight of each unique donor = Σ over its pairs of 1/k_i."""
+    if pairs.empty:
+        return pd.Series(dtype=float)
+    return pairs.groupby("donor_idx")["match_weight"].sum()
+
+
+# ── VALIDATION ───────────────────────────────────────────────────────
+
+def compute_balance(proj_df, donor_df, pairs, covs, threshold):
+    """SMD per covariate: before matching (all donors), after matching
+    (Activity Area vs weighted Reference Area — the validity test) and
+    retained activity units vs weighted Reference Area (diagnostic)."""
+    w = control_weights(pairs)
+    d_idx = w.index.to_numpy()
+    wv = w.to_numpy()
+    retained = np.unique(pairs["proj_idx"].to_numpy())
     rows = []
-    for cov in covs:
-        if cov not in proj_df.columns or cov not in ref_df.columns:
-            continue
-        p   = proj_df[cov].dropna().astype(float).values
-        r   = ref_df[cov].dropna().astype(float).values
-        if len(p) == 0 or len(r) == 0:
-            rows.append({"covariate": cov, "SMD": np.nan,
-                         "proj_mean": np.nan, "ref_mean": np.nan, "passed": False})
-            continue
-        pooled = float(np.sqrt((np.var(p) + np.var(r)) / 2.0))
-        smd    = abs(np.mean(p) - np.mean(r)) / pooled if pooled > 0 else 0.0
-        rows.append({"covariate": cov, "SMD": round(smd, 4),
-                     "proj_mean": round(float(p.mean()), 6),
-                     "ref_mean":  round(float(r.mean()), 6),
-                     "passed":    bool(smd < SMD_THRESHOLD)})
-    if not rows:
-        raise RuntimeError("No valid covariate for SMD.")
+    for c in covs:
+        xa = proj_df[c].to_numpy(dtype=np.float64)
+        xd = donor_df[c].to_numpy(dtype=np.float64)
+        s_before, ma, md = prereg.smd(xa, xd)
+        s_after, _, mr = prereg.smd(xa, xd[d_idx], None, wv)
+        s_ret, mret, _ = prereg.smd(xa[retained], xd[d_idx], None, wv)
+        rows.append({"covariate": c,
+                     "SMD": round(float(s_after), 6) if np.isfinite(s_after) else np.nan,
+                     "SMD_before_matching": round(float(s_before), 6) if np.isfinite(s_before) else np.nan,
+                     "SMD_retained_activity_vs_reference": round(float(s_ret), 6) if np.isfinite(s_ret) else np.nan,
+                     "activity_mean": ma, "reference_weighted_mean": mr,
+                     "donor_pool_mean": md, "retained_activity_mean": mret,
+                     "passed": bool(np.isfinite(s_after) and s_after < threshold)})
     return pd.DataFrame(rows).set_index("covariate")
 
 
-def compute_caliper_audit(matched_df):
-    flag_cols = [c for c in matched_df.columns
-                 if c.endswith("_caliper") or c in
-                 ("texture_exact","tenure_exact","precip_bin_exact","all_calipers_passed")]
-    rows = []
-    for c in flag_cols:
-        v = matched_df[c].dropna().astype(bool)
-        rows.append({"criterion": c, "n": int(len(v)),
-                     "passed_n": int(v.sum()),
-                     "passed_pct": round(float(v.mean()*100), 2) if len(v) else np.nan})
-    return pd.DataFrame(rows)
+def pre_activity_vegetation_test(proj_df, donor_df, pairs, t0_year, spec):
+    """Table 11 / A1.3.3: TOST on the mean NDVI of the 5 years before the start date,
+    Activity Area vs weighted Reference Area, cluster-robust SEs on spatial blocks."""
+    cfg = spec["pre_activity_vegetation"]
+    prefix = cfg["index_prefix"]
+    nyrs = int(cfg["years_before_start"])
+    years_avail = sorted(int(str(c)[len(prefix):]) for c in detect_ndvi_year_cols(proj_df.columns, prefix))
+    if t0_year is None:
+        t0_year = (max(years_avail) + 1) if years_avail else None
+    want = list(range(int(t0_year) - nyrs, int(t0_year))) if t0_year else []
+    cols = [f"{prefix}{y}" for y in want if f"{prefix}{y}" in proj_df.columns and f"{prefix}{y}" in donor_df.columns]
+    res = {"test": cfg["test"], "index_prefix": prefix, "start_year": t0_year,
+           "years_required": want, "years_used": [int(c[len(prefix):]) for c in cols],
+           "margin_type": cfg["margin_type"], "alpha": float(cfg["alpha"]),
+           "woody_structure_evidence": cfg["woody_structure_evidence"]}
+    if len(cols) < nyrs:
+        res.update({"equivalent": False, "status": f"insufficient_years ({len(cols)}/{nyrs})"})
+        return res
+    minv = int(cfg["min_valid_years_per_unit"])
+    A = proj_df[cols].to_numpy(dtype=np.float64)
+    D = donor_df[cols].to_numpy(dtype=np.float64)
+    a_mean = np.where(np.isfinite(A).sum(1) >= minv, np.nanmean(A, axis=1), np.nan)
+    d_mean_all = np.where(np.isfinite(D).sum(1) >= minv, np.nanmean(D, axis=1), np.nan)
+    w = control_weights(pairs)
+    d_idx = w.index.to_numpy()
+    blk = float(cfg["cluster_block_m"])
+    b_a = prereg.lonlat_block_ids(proj_df["lon"], proj_df["lat"], blk)
+    b_d = prereg.lonlat_block_ids(donor_df["lon"].to_numpy()[d_idx], donor_df["lat"].to_numpy()[d_idx], blk)
+    diff = prereg.two_group_difference(a_mean, d_mean_all[d_idx], w.to_numpy(), b_a, b_d)
+    if cfg["margin_type"] == "sd":
+        _, va, _ = prereg.weighted_mean_var(a_mean)
+        _, vr, _ = prereg.weighted_mean_var(d_mean_all[d_idx], w.to_numpy())
+        margin = float(cfg["margin"]) * float(np.sqrt((va + vr) / 2.0))
+    else:
+        margin = float(cfg["margin"])
+    t = prereg.tost(diff["diff"] if diff["diff"] is not None else np.nan,
+                    diff["se"] if diff["se"] is not None else np.nan,
+                    margin, diff["df"], float(cfg["alpha"]))
+    res.update(diff)
+    res.update({"margin_applied": margin, "tost": t, "equivalent": bool(t["equivalent"]),
+                "status": t["status"],
+                "n_activity_units_valid": int(np.isfinite(a_mean).sum()),
+                "n_reference_units_valid": int(np.isfinite(d_mean_all[d_idx]).sum())})
+    return res
 
 
-# ── PLOT ─────────────────────────────────────────────────────────────
-
-def plot_rf_weights(imp_df, out_dir=None):
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    max_imp = max(float(imp_df["rf_importance"].max()), 1e-12)
-    max_w   = max(float(imp_df["knn_weight"].max()),   1e-12)
-
-    ax = axes[0]
-    ax.barh(imp_df["covariate"], imp_df["rf_importance"],
-            color=plt.cm.RdYlGn(imp_df["rf_importance"]/max_imp))
-    ax.axvline(imp_df["rf_importance"].mean(), color="gray", ls="--", alpha=0.7)
-    ax.set(xlabel="RF feature importance",
-           title="Feature importance\nproject vs donor discrimination")
-    ax.grid(axis="x", alpha=0.3)
-
-    ax = axes[1]
-    s = imp_df.sort_values("knn_weight")
-    ax.barh(s["covariate"], s["knn_weight"],
-            color=plt.cm.RdYlGn(s["knn_weight"]/max_w))
-    ax.axvline(1.0, color="black", ls=":", alpha=0.4, label="w=1 (neutral)")
-    ax.set(xlabel="KNN weight (data-driven)",
-           title="Data-driven Mahalanobis weights")
-    ax.legend(fontsize=8); ax.grid(axis="x", alpha=0.3)
-    plt.tight_layout()
-    if out_dir:
-        fig.savefig(Path(out_dir) / "rf_weights.png", dpi=150, bbox_inches="tight")
-    return fig
+def compute_caliper_audit(matched_df, caliper, tol):
+    rows = [{"criterion": "ps_logit_distance <= caliper", "n": int(len(matched_df)),
+             "passed_n": int((matched_df["ps_logit_distance"] <= caliper + 1e-12).sum())}]
+    for c, v in (tol or {}).items():
+        if f"diff_{c}" in matched_df.columns:
+            ok = matched_df[f"diff_{c}"].abs() <= float(v) + 1e-9
+            rows.append({"criterion": f"|{c} difference| <= {v}", "n": int(len(ok)), "passed_n": int(ok.sum())})
+    for c in [c for c in matched_df.columns if c.endswith("_exact")]:
+        v = matched_df[c].astype(bool)
+        rows.append({"criterion": f"{c} (exact)", "n": int(len(v)), "passed_n": int(v.sum())})
+    out = pd.DataFrame(rows)
+    out["passed_pct"] = (out["passed_n"] / out["n"].clip(lower=1) * 100).round(2)
+    return out
 
 
-def plot_smd(smd_df, out_dir=None, filename="SMD_lollipop.png", title="Covariate balance"):
+# ── PLOTS ────────────────────────────────────────────────────────────
+
+def plot_smd(smd_df, out_dir=None, filename="SMD_lollipop.png", title="Covariate balance", threshold=0.1):
     from matplotlib.lines import Line2D
-    fig, ax = plt.subplots(figsize=(9, max(4, len(smd_df)*0.35)))
+    fig, ax = plt.subplots(figsize=(9, max(4, len(smd_df) * 0.45)))
+    y = np.arange(len(smd_df))
     c_pass, c_fail = "#2ca02c", "#d62728"
-    colors = [c_fail if not p else c_pass for p in smd_df["passed"]]
-    ax.hlines(smd_df.index, 0, smd_df["SMD"].fillna(0).values, lw=2, color=colors)
-    ax.scatter(smd_df["SMD"].fillna(0).values, smd_df.index, s=70, color=colors, zorder=5)
-    ax.axvline(SMD_THRESHOLD, color="black", ls="--", lw=1.5)
-    # Explicit legend: what each dot/colour means + the labelled threshold line
-    legend_handles = [
-        Line2D([0], [0], marker="o", color="w", markerfacecolor=c_pass, markersize=9,
-               label=f"PASS  (SMD < {SMD_THRESHOLD})"),
-        Line2D([0], [0], marker="o", color="w", markerfacecolor=c_fail, markersize=9,
-               label=f"FAIL  (SMD ≥ {SMD_THRESHOLD})"),
-        Line2D([0], [0], color="black", ls="--", lw=1.5,
-               label=f"Balance threshold = {SMD_THRESHOLD}"),
+    colors = [c_pass if p else c_fail for p in smd_df["passed"]]
+    if "SMD_before_matching" in smd_df.columns:
+        ax.scatter(smd_df["SMD_before_matching"].fillna(0).values, y, s=40, facecolors="none",
+                   edgecolors="gray", zorder=4)
+    ax.hlines(y, 0, smd_df["SMD"].fillna(0).values, lw=2, color=colors)
+    ax.scatter(smd_df["SMD"].fillna(0).values, y, s=70, color=colors, zorder=5)
+    ax.set_yticks(y); ax.set_yticklabels(smd_df.index)
+    ax.axvline(threshold, color="black", ls="--", lw=1.5)
+    handles = [
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=c_pass, markersize=9, label=f"After matching, PASS (SMD < {threshold})"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=c_fail, markersize=9, label=f"After matching, FAIL (SMD ≥ {threshold})"),
+        Line2D([0], [0], marker="o", color="gray", markerfacecolor="none", ls="", markersize=8, label="Before matching"),
+        Line2D([0], [0], color="black", ls="--", lw=1.5, label=f"Threshold = {threshold}"),
     ]
-    ax.legend(handles=legend_handles, fontsize=8, loc="best", framealpha=0.9)
-    ax.set(xlabel="Standardized Mean Difference (SMD)  —  GS STARR target < 0.1",
-           ylabel="Covariate",
-           title=title)
+    ax.legend(handles=handles, fontsize=8, loc="best", framealpha=0.9)
+    ax.set(xlabel="Standardised mean difference (Activity Area vs weighted Reference Area)",
+           ylabel="Covariate", title=title)
     ax.grid(axis="x", alpha=0.3)
     plt.tight_layout()
     if out_dir:
@@ -959,86 +638,74 @@ def plot_smd(smd_df, out_dir=None, filename="SMD_lollipop.png", title="Covariate
     return fig
 
 
-def plot_match_distances(matched_df, out_dir=None):
+def plot_ps_distribution(lp, ld, pairs, out_dir=None):
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5), sharex=True)
+    w = control_weights(pairs)
+    lo = float(np.nanpercentile(np.concatenate([lp, ld]), 0.5))
+    hi = float(np.nanpercentile(np.concatenate([lp, ld]), 99.5))
+    bins = np.linspace(lo, hi, 60)
+    axes[0].hist(ld, bins=bins, alpha=0.5, density=True, label="Donor pool")
+    axes[0].hist(lp, bins=bins, alpha=0.5, density=True, label="Activity Area")
+    axes[0].set_title("Before matching")
+    if len(w):
+        axes[1].hist(ld[w.index.to_numpy()], bins=bins, weights=w.to_numpy(), alpha=0.5,
+                     density=True, label="Reference Area (weighted)")
+    axes[1].hist(lp, bins=bins, alpha=0.5, density=True, label="Activity Area")
+    axes[1].set_title("After matching")
+    for ax in axes:
+        ax.set_xlabel("logit(propensity score)"); ax.set_ylabel("Density")
+        ax.grid(alpha=0.3); ax.legend(fontsize=8)
+    plt.tight_layout()
+    if out_dir:
+        fig.savefig(Path(out_dir) / "propensity_score_distribution.png", dpi=150, bbox_inches="tight")
+    return fig
+
+
+def plot_match_distances(matched_df, caliper, out_dir=None):
     fig, ax = plt.subplots(figsize=(7, 4))
-    d = matched_df["match_distance"].astype(float).values
-    ax.hist(d, bins=60, edgecolor="white", color="#4C72B0",
-            label="Matched pixels (project → reference)")
-    ax.axvline(d.mean(), color="red", ls="--", lw=1.5,
-               label=f"Mean = {d.mean():.3f}")
-    ax.axvline(np.percentile(d, 95), color="orange", ls=":", lw=1.5,
-               label=f"P95 = {np.percentile(d,95):.3f}")
-    ax.set(xlabel="Whitened Mahalanobis distance (lower = closer match)",
-           ylabel="Number of pixels",
-           title="Match distance distribution")
-    ax.legend(fontsize=8, framealpha=0.9); ax.grid(alpha=0.3)
+    d = matched_df["ps_logit_distance"].astype(float).values
+    ax.hist(d, bins=60, edgecolor="white", color="#4C72B0", label="Matched pairs")
+    ax.axvline(caliper, color="red", ls="--", lw=1.5, label=f"Caliper = {caliper:.4f}")
+    ax.set(xlabel="|Δ logit PS|", ylabel="Pairs", title="Propensity-score distance of matched pairs")
+    ax.legend(fontsize=8); ax.grid(alpha=0.3)
     plt.tight_layout()
     if out_dir:
         fig.savefig(Path(out_dir) / "match_distance_distribution.png", dpi=150, bbox_inches="tight")
     return fig
 
 
-def plot_covariate_pairs(proj_df, matched_df, smd_df, cont_covs,
-                         caliper_tol=None, out_dir=None):
-    """Per-covariate hexbin of the matched pairs: project pixel value (x) vs its
-    matched donor value (y), with the 1:1 line, the caliper band (when in range)
-    and the SMD annotation (full PA vs matched donors).
-
-    Uses the paired columns proj_<cov>/ref_<cov> written by run_matching for the
-    mandatory calipers, and falls back to proj_idx (join to proj_df) for the
-    other covariates (e.g. NDVI_slope_5yr).
-    """
-    caliper_tol = caliper_tol or {}
-    covs = [c for c in cont_covs if (c in matched_df.columns or f"ref_{c}" in matched_df.columns)]
+def plot_covariate_pairs(matched_df, smd_df, covs, tol=None, out_dir=None):
+    tol = tol or {}
+    covs = [c for c in covs if f"ref_{c}" in matched_df.columns and f"proj_{c}" in matched_df.columns]
     if not covs:
         return None
-    has_pidx = "proj_idx" in matched_df.columns
     ncol = 3
     nrow = int(np.ceil(len(covs) / ncol))
     fig, axes = plt.subplots(nrow, ncol, figsize=(ncol * 4.3, nrow * 3.6), squeeze=False)
     axes = axes.ravel()
-
     for i, cov in enumerate(covs):
         ax = axes[i]
-        # donor (y) and project (x) values, paired per matched row
-        y = (matched_df[f"ref_{cov}"] if f"ref_{cov}" in matched_df.columns
-             else matched_df[cov]).astype(float).to_numpy()
-        if f"proj_{cov}" in matched_df.columns:
-            x = matched_df[f"proj_{cov}"].astype(float).to_numpy()
-        elif has_pidx and cov in proj_df.columns:
-            x = proj_df[cov].reindex(matched_df["proj_idx"].to_numpy()).astype(float).to_numpy()
-        else:
-            ax.set_visible(False)
-            continue
+        x = matched_df[f"proj_{cov}"].astype(float).to_numpy()
+        y = matched_df[f"ref_{cov}"].astype(float).to_numpy()
         m = np.isfinite(x) & np.isfinite(y)
         x, y = x[m], y[m]
         if len(x) == 0:
-            ax.set_visible(False)
-            continue
-
+            ax.set_visible(False); continue
         ax.hexbin(x, y, gridsize=30, cmap="viridis", mincnt=1, linewidths=0.2)
-        lo = float(min(x.min(), y.min()))
-        hi = float(max(x.max(), y.max()))
-        ax.plot([lo, hi], [lo, hi], "k-", lw=1.0)                     # 1:1 line
-        tol = caliper_tol.get(cov)
-        if tol is not None and 0 < tol < (hi - lo):                  # band only if visible in range
-            ax.plot([lo, hi], [lo + tol, hi + tol], "r--", lw=0.8, alpha=0.7)
-            ax.plot([lo, hi], [lo - tol, hi - tol], "r--", lw=0.8, alpha=0.7)
-
+        lo, hi = float(min(x.min(), y.min())), float(max(x.max(), y.max()))
+        ax.plot([lo, hi], [lo, hi], "k-", lw=1.0)
+        t = tol.get(cov)
+        if t is not None and 0 < t < (hi - lo):
+            ax.plot([lo, hi], [lo + t, hi + t], "r--", lw=0.8, alpha=0.7)
+            ax.plot([lo, hi], [lo - t, hi - t], "r--", lw=0.8, alpha=0.7)
         if cov in smd_df.index:
-            smd = smd_df.loc[cov, "SMD"]
-            tag = "PASS" if bool(smd_df.loc[cov, "passed"]) else "FAIL"
-            ax.set_title(f"{cov} | SMD={smd:.4f} {tag}", fontsize=9)
-        else:
-            ax.set_title(cov, fontsize=9)
-        ax.set_xlabel("Project Area")
-        ax.set_ylabel("Matched donor")
+            ax.set_title(f"{cov} | SMD={smd_df.loc[cov, 'SMD']:.4f} "
+                         f"{'PASS' if bool(smd_df.loc[cov, 'passed']) else 'FAIL'}", fontsize=9)
+        ax.set_xlabel("Activity pixel"); ax.set_ylabel("Matched reference pixel")
         ax.grid(alpha=0.25)
-
     for j in range(len(covs), len(axes)):
         axes[j].set_visible(False)
-
-    fig.suptitle("Matched pairs; SMD annotated = full PA vs matched donors", fontsize=11)
+    fig.suptitle("Matched pairs (red dashed = Table 11 pair tolerance)", fontsize=11)
     plt.tight_layout(rect=[0, 0, 1, 0.97])
     if out_dir:
         fig.savefig(Path(out_dir) / "covariate_match_pairs.png", dpi=150, bbox_inches="tight")
@@ -1048,178 +715,247 @@ def plot_covariate_pairs(proj_df, matched_df, smd_df, cont_covs,
 # ── MAIN ─────────────────────────────────────────────────────────────
 
 def run_matching_step(base_dirs=None, output_dir=None,
-                      proj_df=None, donor_df=None, meta=None, verbose=True):
+                      proj_df=None, donor_df=None, meta=None, verbose=True,
+                      spec_path=None):
     """
-    Returns (matched_df, weights_dict, imp_df, smd_df, figs, out_dir).
+    Returns (matched_df, ps_model_dict, ps_coef_df, smd_df, figs, out_dir).
     """
     if base_dirs is None:
-        raise RuntimeError(
-            "base_dirs not provided. Pass base_dirs=[out01] from the runner "
-            "or specify the Step 01 output directory."
-        )
+        raise RuntimeError("base_dirs not provided. Pass base_dirs=[out01].")
     base_dirs = [Path(b) for b in base_dirs]
-    out_dir   = Path(output_dir) if output_dir else base_dirs[0].parent / STEP_DIRNAME
+    out_dir = Path(output_dir) if output_dir else base_dirs[0].parent / STEP_DIRNAME
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if verbose:
-        print(f"\n{'='*60}")
-        print(f"STEP 02 — Matching | K={K_NEIGHBOURS} | "
-              f"candidates={KNN_QUERY_CANDIDATES} | N_donor={format_int_or_all(N_DONOR_SAMPLE)}")
-        print(f"Output: {out_dir}")
-        print(f"{'='*60}")
+    spec = resolve_spec(spec_path)
+    reg_check = prereg.verify_registered(spec, REGISTERED_SPEC_PATH)
+    m = spec["matching"]
+    bal = spec["balance"]
 
     if proj_df is None:
-        proj_df  = load_df(find_file(base_dirs, "project_pixels_raw"))
+        proj_df = load_df(find_file(base_dirs, "project_pixels_raw"))
     if donor_df is None:
         donor_df = load_df(find_file(base_dirs, "donor_pixels_raw"))
     if meta is None:
         rp = base_dirs[0] / "extraction_report.json"
         meta = json.load(open(rp)) if rp.exists() else {}
+    run_id = meta.get("run_id", "")
 
-    cont_covs = [c for c in (meta.get("continuous_covariates") or [])
-                 if c not in ("pixel_area_ha", "ndvi_valid_years")
-                 and c not in EXCLUDE_COVARIATES_FROM_MATCHING
-                 and not c.startswith("precip_bin")]
-    if not cont_covs:
-        raise RuntimeError("continuous_covariates empty. Run Step 01.")
-    if EXCLUDE_COVARIATES_FROM_MATCHING:
-        _excl = [c for c in EXCLUDE_COVARIATES_FROM_MATCHING
-                 if c in (meta.get("continuous_covariates") or [])]
-        if _excl:
-            print(f"    Covariates EXCLUDED from matching (config): {_excl}")
+    if verbose:
+        print(f"\n{'=' * 60}")
+        print(f"STEP 02 — Propensity-score matching (STARR v1.0) | k={m['ratio_k']} | "
+              f"replacement={m['replacement']} | donor cap={format_int_or_all(spec['donor_pool']['donor_cap_n'])}")
+        print(f"Specification: {spec['_source']} | sha256 {prereg.spec_hash(spec)[:16]}… | {reg_check['status']}")
+        print(f"Output: {out_dir}")
+        print(f"{'=' * 60}")
 
-    ndvi_year_cols = meta.get("ndvi_year_cols") or detect_ndvi_year_cols(proj_df.columns)
-    print(f"    Mahalanobis covariates: {cont_covs}")
-    print(f"    Annual NDVI: {ndvi_year_cols}")
+    # ── covariates ──
+    excl = set(m.get("ps_covariates_excluded") or [])
+    if m["ps_covariates"] == "all_continuous_from_step01":
+        covs = [c for c in (meta.get("continuous_covariates") or [])
+                if c not in excl and not str(c).startswith("precip_bin")]
+    else:
+        covs = list(m["ps_covariates"])
+    for c in bal["mandatory_continuous"]:
+        if c not in covs:
+            covs.append(c)
+    if not covs:
+        raise RuntimeError("No PS covariates. Run Step 01.")
 
-    check_cols(proj_df,  cont_covs + ["WRB2_CODE", "lon", "lat"], "project_df")
-    check_cols(donor_df, cont_covs + ["WRB2_CODE", "lon", "lat"], "donor_df")
+    # ── mandatory columns (Table 11) ──
+    for name, df in [("project_df", proj_df), ("donor_df", donor_df)]:
+        miss = [c for c in dict.fromkeys(MANDATORY_COLUMNS + covs + ["lon", "lat"]) if c not in df.columns]
+        if miss:
+            raise RuntimeError(
+                f"STEP 02 blocked: {name} misses mandatory columns {miss} "
+                "(STARR Table 11: texture, elevation, slope, mean annual precipitation). "
+                "Export them from GEE (Covariate_Extraction.js) and re-run Step 01.")
 
-    print("\n[1] Texture WRB...")
-    # B1: explicit fail on mandatory caliper bands BEFORE transforming the data.
-    validate_mandatory_calipers(proj_df, donor_df)
-    proj_df  = assign_texture(proj_df)
+    print("\n[1] Texture class (WRB2 → texture) and categorical covariates")
+    proj_df = assign_texture(proj_df)
     donor_df = assign_texture(donor_df)
 
-    proj_df  = proj_df.dropna(subset=cont_covs).reset_index(drop=True)
-    donor_df = donor_df.dropna(subset=cont_covs).reset_index(drop=True)
-    # Removal of physically invalid outliers/nodata (SOC<=0, NDVI out of range)
-    proj_df  = drop_invalid_covariate_rows(proj_df,  "PROJECT")
+    compliance_issues = []
+    tenure_col = detect_col(proj_df, donor_df, TENURE_COLUMN_CANDIDATES)
+    if tenure_col is None:
+        if m.get("tenure_declared_uniform"):
+            tenure_note = ("No tenure column: the specification declares that the donor pool was "
+                           "restricted upstream to the Activity Area's tenure status (document in PDD).")
+        elif DIAGNOSTIC_RUN:
+            tenure_note = "No tenure column — DIAGNOSTIC RUN, Table 11 tenure criterion NOT applied."
+            compliance_issues.append("tenure_not_matched (Table 11)")
+        elif m.get("tenure_required", True):
+            raise RuntimeError(
+                "STEP 02 blocked: STARR Table 11 requires matched units to share the same Tenure "
+                "Status, but no tenure column was found in both project and donor data "
+                f"(looked for {TENURE_COLUMN_CANDIDATES}).\n"
+                "Options: (a) add a tenure band/attribute to the covariate export; "
+                "(b) restrict the donor pool upstream to the same tenure and set "
+                "matching.tenure_declared_uniform=true in the specification JSON (document in PDD); "
+                "(c) diagnostic only: STARR_DIAGNOSTIC_RUN=1 (outputs flagged non-compliant).")
+        else:
+            tenure_note = "tenure_required=False in the specification."
+            compliance_issues.append("tenure_not_matched (Table 11)")
+    else:
+        tenure_note = f"exact match on '{tenure_col}'"
+        if tenure_col != "tenure":
+            proj_df["tenure"] = proj_df[tenure_col]
+            donor_df["tenure"] = donor_df[tenure_col]
+    eco_col = detect_col(proj_df, donor_df, ECOREGION_COLUMN_CANDIDATES)
+    woody_col = detect_col(proj_df, donor_df, WOODY_COLUMN_CANDIDATES)
+    for col, std in [(eco_col, "ecoregion"), (woody_col, "woody_class")]:
+        if col and col != std:
+            proj_df[std] = proj_df[col]
+            donor_df[std] = donor_df[col]
+    available = {"texture_class": True, "tenure": tenure_col is not None,
+                 "ecoregion": eco_col is not None, "woody_class": woody_col is not None}
+    strata_cols = [c for c in m["categorical_exact"] if available.get(c, c in proj_df.columns and c in donor_df.columns)]
+    print(f"    Exact strata  : {strata_cols}")
+    print(f"    Tenure        : {tenure_note}")
+    print(f"    Ecoregion     : {'exact on ' + eco_col if eco_col else 'enforced upstream (donor pool clipped to the L3 ecoregion in GEE)'}")
+    print(f"    Woody class   : {'exact on ' + woody_col if woody_col else 'not available — external woody-structure evidence required (§7.3.4.6)'}")
+
+    # ── missing data: complete case (pre-registered) ──
+    need = list(dict.fromkeys(covs + list(m.get("pair_tolerances", {}).keys())))
+    proj_df = proj_df.dropna(subset=need).reset_index(drop=True)
+    donor_df = donor_df.dropna(subset=need).reset_index(drop=True)
+    proj_df = drop_invalid_covariate_rows(proj_df, "PROJECT")
     donor_df = drop_invalid_covariate_rows(donor_df, "DONOR")
-    print(f"    Project: {len(proj_df):,} | Donor: {len(donor_df):,}")
     if len(proj_df) == 0 or len(donor_df) == 0:
-        raise RuntimeError("Empty dataset after dropna/covariate outlier removal.")
+        raise RuntimeError("Empty dataset after complete-case / nodata removal.")
+    cap = spec["donor_pool"]["donor_cap_n"]
+    if cap is not None and len(donor_df) > int(cap):
+        donor_df = stratified_donor_cap(donor_df, cap, "texture_class", int(spec["donor_pool"]["donor_cap_seed"]))
+    print(f"    Activity units: {len(proj_df):,} | Donor units: {len(donor_df):,}")
 
-    print("\n[2] Donor prefilter (wide)...")
-    donor_df = auto_prefilter_donor(proj_df, donor_df, cont_covs)
+    print("\n[2] Propensity score (logistic regression, IRLS)")
+    print(f"    PS covariates : {covs}")
+    lp, ld, coef_df, ps_info = fit_propensity(proj_df, donor_df, covs, spec)
+    caliper, caliper_rule = resolve_caliper(lp, ld, spec)
+    print(f"    converged={ps_info['converged']} iter={ps_info['iterations']} | caliper={caliper:.6f} ({caliper_rule})")
 
-    weights_dict = {c: 1.0 for c in cont_covs}  # plain Mahalanobis: uniform weights (no RF)
-    imp_df = None
+    print("\n[3] Nearest-neighbour matching on logit PS")
+    pairs, unmatched_df, strata_df = match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec)
+    if pairs.empty:
+        raise RuntimeError("No activity unit matched within the caliper and Table 11 tolerances. "
+                           "This is a failed match under the pre-registered specification.")
+    matched_df = build_matched_records(pairs, proj_df, donor_df, lp, ld, covs, run_id, strata_cols)
 
-    print("\n[3] KNN plain Mahalanobis matching + hard calipers (batched, without RF)...")
-    matched_df, tex_summary, unmatched_df = run_matching(
-        proj_df, donor_df, weights_dict, cont_covs, meta)
+    n_pairs = len(matched_df)
+    n_retained = int(matched_df["proj_idx"].nunique())
+    n_unique = int(matched_df["donor_idx"].nunique())
+    retained_pct = n_retained / max(1, len(proj_df)) * 100
+    print(f"    Pairs: {n_pairs:,} | activity retained: {n_retained:,}/{len(proj_df):,} "
+          f"({retained_pct:.1f}%) | unique reference px: {n_unique:,}")
 
-    if matched_df.empty:
-        raise RuntimeError("No pixel matched after hard calipers. "
-                           "Increase KNN_QUERY_CANDIDATES or enable ALLOW_TEXTURE_FALLBACK.")
-
-    n_matched  = len(matched_df)
-    n_unique   = matched_df[["ref_lon","ref_lat"]].drop_duplicates().shape[0]
-    n_unmatch  = len(unmatched_df)
-    reuse_n    = int(matched_df.get("reuse_exceeded", pd.Series(dtype=bool)).sum()) \
-                 if "reuse_exceeded" in matched_df.columns else 0
-
-    print(f"\n    Matched   : {n_matched:,}")
-    print(f"    Unmatched : {n_unmatch:,}")
-    print(f"    Unique ref: {n_unique:,}")
-
-    print(f"\n[5] SMD validation (< {SMD_THRESHOLD})...")
-    smd_df = compute_smd(proj_df, matched_df, cont_covs)
+    print(f"\n[4] Balance (SMD < {bal['smd_threshold']}) — Activity Area vs weighted Reference Area")
+    smd_df = compute_balance(proj_df, donor_df, pairs, covs, float(bal["smd_threshold"]))
     for cov, row in smd_df.iterrows():
-        print(f"    {'PASS' if row['passed'] else 'FAIL':4s} {cov:20s}: SMD={row['SMD']:.4f}")
+        print(f"    {'PASS' if row['passed'] else 'FAIL':4s} {cov:20s}: SMD={row['SMD']:.4f} "
+              f"(before {row['SMD_before_matching']:.4f})")
+    mand_missing = [c for c in bal["mandatory_continuous"] if c not in smd_df.index]
+    smd_ok = bool(smd_df["passed"].all()) and not mand_missing
 
-    # ndvi_smd_df = compute_smd(proj_df, matched_df, ndvi_year_cols) \
-    #               if ndvi_year_cols else pd.DataFrame()
-    # if not ndvi_smd_df.empty:
-    #     print("\n    Annual NDVI balance:")
-    #     for cov, row in ndvi_smd_df.iterrows():
-    #         print(f"    {'PASS' if row['passed'] else 'FAIL':4s} {cov:20s}: SMD={row['SMD']:.4f}")
+    print("\n[5] Pre-activity vegetation equivalence (TOST)")
+    veg = pre_activity_vegetation_test(proj_df, donor_df, pairs, meta.get("t0_year"), spec)
+    if veg.get("tost"):
+        t = veg["tost"]
+        print(f"    Δ mean NDVI = {veg.get('diff')} | margin ±{veg.get('margin_applied')} | "
+              f"90% CI [{t.get('ci_low')}, {t.get('ci_high')}] | p_TOST={t.get('p_tost')} → "
+              f"{'EQUIVALENT' if veg['equivalent'] else 'NOT EQUIVALENT'}")
+    else:
+        print(f"    {veg.get('status')}")
 
-    caliper_audit = compute_caliper_audit(matched_df)
+    exact_ok = all(bool(matched_df[c].all()) for c in matched_df.columns if c.endswith("_exact"))
+    tol = m.get("pair_tolerances") or {}
+    caliper_audit = compute_caliper_audit(matched_df, caliper, tol)
+    tol_ok = bool((caliper_audit["passed_n"] == caliper_audit["n"]).all())
+    matching_valid = bool(smd_ok and exact_ok and tol_ok and veg.get("equivalent", False))
+    if not matching_valid:
+        print("    " + "!" * 56)
+        print("    MATCHING INVALID under the pre-registered specification.")
+        print("    Step 04 will refuse to lock the Reference Area.")
+        print("    " + "!" * 56)
 
-    print("\n[6] Plot + saving...")
-    fig_s = plot_smd(smd_df, out_dir, "SMD_lollipop.png", "Mandatory covariate balance")
-    fig_d = plot_match_distances(matched_df, out_dir)
-    # Per-covariate hexbin of the matched pairs (project vs matched donor)
-    caliper_tol = {
-        "SOC_g_kg":      (abs(float(proj_df["SOC_g_kg"].mean())) * CALIPER_SOC_FRAC_OF_PROJECT_MEAN
-                          if "SOC_g_kg" in proj_df.columns else None),
-        "NDVI_t0":       (abs(float(proj_df["NDVI_t0"].mean())) * CALIPER_NDVI_T0_FRAC_OF_PROJECT_MEAN
-                          if "NDVI_t0" in proj_df.columns else None),
-        "elevation":     CALIPER_ELEVATION_M,
-        "slope_deg":     CALIPER_SLOPE_DEG,
-        "dist_roads_km": CALIPER_ROADS_KM,
+    print("\n[6] Plots + saving")
+    figs = {
+        "smd": plot_smd(smd_df, out_dir, "SMD_lollipop.png",
+                        "Covariate balance (STARR §7.3.4.7)", float(bal["smd_threshold"])),
+        "propensity": plot_ps_distribution(lp, ld, pairs, out_dir),
+        "distances": plot_match_distances(matched_df, caliper, out_dir),
     }
-    fig_p = plot_covariate_pairs(proj_df, matched_df, smd_df, cont_covs, caliper_tol, out_dir)
-    # fig_n = plot_smd(ndvi_smd_df, out_dir, "SMD_annual_NDVI.png",
-                    #  "Annual NDVI balance") if not ndvi_smd_df.empty else None
+    figs["pairs"] = plot_covariate_pairs(matched_df, smd_df, covs, tol, out_dir)
 
+    spec_file, spec_sha = prereg.freeze_spec(spec, out_dir, run_id, reg_check)
     matched_df.to_parquet(out_dir / "reference_area_pixels.parquet", index=False)
     matched_df.to_csv(out_dir / "reference_area_pixels.csv", index=False)
     unmatched_df.to_csv(out_dir / "unmatched_project_pixels.csv", index=False)
-    # imp_df.to_csv(out_dir / "feature_importance.csv", index=False)
     smd_df.to_csv(out_dir / "SMD_table.csv")
-    # if not ndvi_smd_df.empty:
-        # ndvi_smd_df.to_csv(out_dir / "SMD_annual_NDVI_table.csv")
-    tex_summary.to_csv(out_dir / "texture_summary.csv", index=False)
+    strata_df.to_csv(out_dir / "strata_summary.csv", index=False)
+    strata_df.to_csv(out_dir / "texture_summary.csv", index=False)   # legacy name
     caliper_audit.to_csv(out_dir / "caliper_audit.csv", index=False)
+    coef_df.to_csv(out_dir / "propensity_model_coefficients.csv", index=False)
+    with open(out_dir / "pre_activity_vegetation_equivalence.json", "w") as f:
+        json.dump(veg, f, indent=2, default=str)
 
+    reasons = unmatched_df["reason"].value_counts().to_dict() if not unmatched_df.empty else {}
     summary = {
-        "run_id":                meta.get("run_id",""),
-        "timestamp_utc":         datetime.now(timezone.utc).isoformat(),
-        "matching_method":       "Plain Mahalanobis KNN, on-the-fly batches (no RF weights)",
-        "donor_pool_rule":       "Non-Forest at T0, >5km from the PA (GEE Annex A.2.2 Step A)",
-        "donor_cap_method":      "stratified_by_texture_class" if N_DONOR_SAMPLE is not None else "no_cap",
-        "donor_loading_note":    ("Donor fully loaded in RAM from parquet, then "
-                                  "stratified cap by texture. It is NOT batch streaming "
-                                  "(the runner comment was inaccurate)."),
-        "mandatory_calipers_enforced": bool(REQUIRE_MANDATORY_CALIPERS),
-        "mandatory_caliper_columns":   list(MANDATORY_CALIPER_COLUMNS),
-        "k_neighbours":          int(K_NEIGHBOURS),
-        "knn_query_candidates":  int(KNN_QUERY_CANDIDATES),
-        "n_donor_sample":        None if N_DONOR_SAMPLE is None else int(N_DONOR_SAMPLE),
-        "allow_texture_fallback":bool(ALLOW_TEXTURE_FALLBACK),
-        "weights":               weights_dict,
-        "matched_n":             int(n_matched),
-        "unmatched_project_n":   int(n_unmatch),
-        "unique_donor_n":        int(n_unique),
-        "reuse_exceeded_n":      int(reuse_n),
-        "SMD_max":               float(smd_df["SMD"].max()),
-        "SMD_all_passed":        bool(smd_df["passed"].all()),
-        # "NDVI_annual_SMD_max":   None if ndvi_smd_df.empty else float(ndvi_smd_df["SMD"].max()),
-        "hard_calipers_all_passed": bool(matched_df["all_calipers_passed"].all())
-                                    if "all_calipers_passed" in matched_df.columns else False,
-        "cont_covs":             cont_covs,
-        "ndvi_year_cols":        ndvi_year_cols,
-        "next_step":             "03_STARR_twin_test_selection.py",
+        "run_id": run_id,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "methodology": prereg.METHODOLOGY_REF,
+        "matching_method": "Propensity-score nearest-neighbour matching on logit PS (logistic regression, IRLS)",
+        "specification_file": str(spec_file),
+        "specification_sha256": spec_sha,
+        "specification_registered_check": reg_check,
+        "diagnostic_run": bool(DIAGNOSTIC_RUN),
+        "compliance_issues": compliance_issues,
+        "ps_model": ps_info,
+        "caliper_logit_ps": caliper,
+        "caliper_rule": caliper_rule,
+        "ratio_k": int(m["ratio_k"]),
+        "replacement": bool(m["replacement"]),
+        "exact_strata": strata_cols,
+        "tenure_treatment": tenure_note,
+        "pair_tolerances": tol,
+        "activity_units_n": int(len(proj_df)),
+        "donor_units_n": int(len(donor_df)),
+        "matched_n": int(n_pairs),
+        "activity_units_retained_n": n_retained,
+        "activity_units_retained_pct": round(retained_pct, 3),
+        "unmatched_project_n": int(len(unmatched_df)),
+        "unmatched_reasons": reasons,
+        "unique_donor_n": n_unique,
+        "SMD_max": float(smd_df["SMD"].max()),
+        "SMD_all_passed": smd_ok,
+        "mandatory_continuous_missing": mand_missing,
+        "categorical_exact_all_passed": exact_ok,
+        "table11_tolerances_all_passed": tol_ok,
+        "pre_activity_vegetation_equivalent": bool(veg.get("equivalent", False)),
+        "pre_activity_vegetation_test": veg,
+        "woody_structure_evidence_required": True,
+        "matching_valid": matching_valid,
+        "failed_match_consequence": spec["failed_match_consequence"],
+        "cont_covs": covs,
+        "ps_covariates": covs,
+        "ndvi_year_cols": meta.get("ndvi_year_cols") or detect_ndvi_year_cols(proj_df.columns),
+        "t0_year": meta.get("t0_year"),
+        "next_step": "03_STARR_twin_test_selection.py",
     }
     with open(out_dir / "matching_summary.json", "w") as f:
-        json.dump(summary, f, indent=2)
+        json.dump(summary, f, indent=2, default=str)
 
     if verbose:
-        print(f"\n{'='*60}")
-        print(f"  Matched          : {n_matched:,}")
-        print(f"  Unmatched        : {n_unmatch:,}")
+        print(f"\n{'=' * 60}")
+        print(f"  Pairs            : {n_pairs:,}")
         print(f"  SMD max          : {smd_df['SMD'].max():.4f}")
-        # if not ndvi_smd_df.empty:
-        #     print(f"  NDVI SMD max     : {ndvi_smd_df['SMD'].max():.4f}")
+        print(f"  NDVI equivalence : {veg.get('equivalent')}")
+        print(f"  Matching valid   : {matching_valid}")
+        print(f"  Spec sha256      : {spec_sha}")
         print(f"  Output           : {out_dir}")
-        print(f"{'='*60}")
+        print(f"{'=' * 60}")
 
-    # figs = {"smd": fig_s, "distances": fig_d, "ndvi_smd": fig_n}
-    figs = {"smd": fig_s, "distances": fig_d}
-    return matched_df, weights_dict, imp_df, smd_df, figs, out_dir
+    ps_model = {"coefficients": dict(zip(coef_df["term"], coef_df["coef_standardised"])),
+                "caliper_logit_ps": caliper}
+    return matched_df, ps_model, coef_df, smd_df, figs, out_dir
 
 
 def main():

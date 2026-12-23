@@ -1,18 +1,34 @@
 # STARR SEMDB — ArcGIS Pro Python Toolbox
 
-ArcGIS Pro port of the GS STARR Track 1 SEMDB pipeline (Steps 01–05:
-covariate extraction → hard-caliper Mahalanobis KNN matching → twin /
-parallel-trends test → reference-area lock → unadjusted baseline + CI90 /
-UNCBSL).
+ArcGIS Pro port of the GS STARR Track 1 SEMDB pipeline, aligned to the final
+methodology **GS4GG PAA M400-20 STARR v1.0 (published 23/12/2026)** (Steps 01–05:
+covariate extraction → pre-registered propensity-score matching → pre-trend
+equivalence test → reference-area lock (10-year Baseline Validity Period, SHA-256)
+→ unadjusted baseline + UNC_BSL).
+
+## STARR v1.0 in one table
+
+| Requirement | Where |
+|---|---|
+| Pre-registered matching spec, frozen with SHA-256; spec search refused (§7.3.3(d), A1.2) | `steps/starr_preregistration.py`, `02_matching/matching_specification.json`, tool fields *Matching specification JSON* / *Registered …* |
+| Propensity-score matching, caliper on logit PS (§7.3.4.5, A1.3.2, footnote 3) | Step 02 |
+| Exact texture, tenure (mandatory), ecoregion; elevation ±200 m, slope ±10° (Table 11) | Step 02 |
+| SMD < 0.10 for every continuous covariate incl. mean annual precipitation (§7.3.4.7) | Step 02 `SMD_table.csv` |
+| Pre-activity NDVI equivalence (TOST, pre-registered margin) (Table 11) | Step 02 `pre_activity_vegetation_equivalence.json` |
+| Pre-trend slope-equivalence + placebo, no pair trimming (§7.3.4.10, A1.3.5) | Step 03 `twin_test_report.json` |
+| Lock only valid matches; 10-yr validity; hashes (§7.3.3, §15.7.3) | Step 04 manifest; Step 05 re-checks hashes |
+| ΔC_ref = matching-weighted mean; SE with model error; UNC_BSL = 0.654·t·SE/mean; negative → 0; Phase 1 = 0 (A1.5, Eq. 1-5, Table 12) | Step 05 |
+| DAF once on net removals (Eq. 21) | Step 05 report, `pm_handoff_crediting` |
 
 ## Why the results are identical to the Colab version
 
 The statistical core is **the same code**. This package reuses, unchanged, the
 Colab step modules:
 
-- `steps/02_STARR_matching_data_weights.py` — matching (Mahalanobis + hard calipers)
-- `steps/03_STARR_twin_test_selection.py` — twin / parallel-trends test
-- `steps/05_STARR_baseline_confidence_interval_UNCBSL.py` — baseline, CI90, UNCBSL
+- `steps/starr_preregistration.py` — pre-registered specification + statistics helpers
+- `steps/02_STARR_matching_data_weights.py` — propensity-score matching + balance tests
+- `steps/03_STARR_twin_test_selection.py` — pre-trend slope-equivalence / placebo test
+- `steps/05_STARR_baseline_confidence_interval_UNCBSL.py` — baseline, UNC_BSL
 
 Only the **I/O layer** is different: instead of `rasterio` / `geopandas` (not in
 ArcGIS Pro) it uses **GDAL / OGR / pyproj**, which ship inside the ArcGIS Pro
@@ -30,12 +46,8 @@ downstream number is produced by the unchanged Step 05 code.
   present with GDAL); pyproj is only a fallback if it happens to be importable.
   If a covariate raster has no embedded CRS, the tool falls back to the **FNF
   shapefile's CRS**.
-- **scikit-learn is NOT required.** Step 02 uses it if present; if it is missing
-  (as on many ArcGIS installs) the toolbox automatically falls back to
-  `steps/_sklearn_fallback.py` — numpy/scipy drop-ins for `StandardScaler`,
-  `LedoitWolf` and `NearestNeighbors` that reproduce scikit-learn **identically**
-  (validated: Ledoit-Wolf covariance bit-identical, same k-NN neighbours). No
-  installation needed either way. The run log states which path was used.
+- **scikit-learn is NOT required.** The propensity model (logistic regression by
+  IRLS) and the matching are written in numpy/scipy.
 - No extension is required (the default donor point-in-polygon filter uses core arcpy).
 - The GEE covariate/AGB GeoTIFFs (produced by the unchanged `Covariate_Extraction.js`).
 
@@ -64,10 +76,15 @@ even after the dialog closes.
 | Output folder | outputs go to `<folder>/STARR_outputs/<run_id>/…` |
 | FNF / Eligible shapefile | optional donor spatial filters |
 | Donor extent (km) | `full` or 5/10/20/30 around the PA edge |
-| K neighbours | **K:1 matching** (each project pixel → up to K control donors) |
-| KNN query candidates | candidates screened before the hard calipers |
+| Matching ratio k | PSM with replacement, up to k controls per activity pixel (weights 1/k). Part of the pre-registered spec |
+| PS candidates | nearest logit-PS candidates screened per activity pixel |
 | Donor sample cap | 0 = use all donors |
-| T0 / monitoring year, min period, project area (ha) | Step 05 |
+| T0 / monitoring year, Phase 2 start, project area (ha) | Step 05. Phase 2 start ≤ Year 4 (≤ Year 9 only with the §7.3.7.3(a) exception box) |
+| Previous monitoring year | blank for the first verification (= T0); otherwise the previous verification year |
+| Carbon model RMSE (or prediction SE), bias and its SE | **Required** (STARR 36): model prediction error goes into the SE of ΔC_ref; a significant bias is corrected |
+| LUC map accuracy, RA cloud cover | §15.10 checks (> 85 %, < 20 %) |
+| Matching specification JSON / Registered spec | optional overrides of the default spec; the registered file is enforced (no spec search) |
+| Diagnostic run | lets the tool run without tenure data or model error; outputs are flagged NON-COMPLIANT |
 | AGB rasters (control/project × T0/Y) + units | Step 05 (`AGB_Mg_ha` or `tC_ha`) |
 | Root:shoot ratio R, carbon fraction CF | Step 05 carbon conversion: C = AGB × CF × (1+R). Set **R = 0** if the raster already includes roots or is already total carbon. |
 
@@ -82,7 +99,9 @@ no longer fails. If you still hit a path error, pick a shorter output folder.
 
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
 (`WRB2_CODE`, `SOC_g_kg`, `NDVI_t0`, `elevation`, `slope_deg`, `dist_roads_km`,
-`precip_mm_yr`, `NDVI_<year>`, optional `tenure`). GEE exports these; GDAL reads
+`precip_mm_yr`, `NDVI_<year>`, and `tenure` — mandatory under Table 11 unless the
+specification declares the donor pool restricted to the same tenure upstream;
+optional `ecoregion`, `woody_class`). GEE exports these; GDAL reads
 them. If a raster has generic band names, set them once with
 `gdal_edit`/`arcpy` or re-export from GEE with band names.
 
@@ -103,9 +122,11 @@ written in a short temp folder and moved to the (possibly very long) output path
 ## Two tools in this toolbox
 
 1. **STARR SEMDB Baseline (Steps 01-05)** — the full pipeline.
-2. **STARR — Step 05 only (baseline / CI / UNCBSL)** — recompute the baseline for
-   an existing run (reuses the Steps 03/04 outputs already on disk, no
-   re-matching). Point it at the run folder + the AGB rasters.
+2. **STARR — Step 05 only (baseline / UNC_BSL)** — recompute the baseline at a new
+   verification for an existing locked run (reuses the Steps 03/04 outputs, no
+   re-matching, re-checks the Reference Area hashes and the Baseline Validity
+   Period). Point it at the run folder + the stock rasters of the previous and
+   current monitoring dates.
 
 ## Status & known limits (ArcGIS build v0.2)
 
