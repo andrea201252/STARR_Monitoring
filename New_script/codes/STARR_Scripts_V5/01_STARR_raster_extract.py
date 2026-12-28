@@ -245,12 +245,20 @@ def detect_t0_year(band_names, year_list):
     return max(year_list) + 1 if year_list else None
 
 
+# Annual (NDVI_YYYY) and multi-year (NDVI2_YYYY) NDVI series: a missing year/period is
+# allowed (NaN); the minimum number of valid observations is applied in Steps 02-03.
+NDVI_SERIES_PATTERN = re.compile(r"^NDVI\d?_\d{4}$")
+
+
 def detect_continuous_covariates(band_names):
     skip = {"is_project", "is_donor", "ndvi_valid_years", "pixel_area_ha",
             "lon", "lat", "precip_bin", "precip_bin_100mm", "precip_bin_250mm",
             # categorical bands: matched exactly in Step 02, never averaged
-            "WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class"}
-    skip_pat = re.compile(r"^(NDVI_\d{4}|band_\d+)$")
+            "WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class",
+            # v11: the pre-trend slope is tested in Step 03, so it is not matched on;
+            # the stratum's audit bands are not covariates (CHM only stratifies).
+            "NDVI_slope_5yr", "landcover_fine", "chm_mean_m"}
+    skip_pat = re.compile(r"^(NDVI\d?_\d{4}|band_\d+)$")
     return [b for b in band_names
             if b not in skip and not skip_pat.match(b)]
 
@@ -260,16 +268,26 @@ def detect_continuous_covariates(band_names):
 def _process_block(data, transform, transformer, band_names, row_offset, tile_name=""):
     H, W = data.shape[1], data.shape[2]
     m    = data.mask
+    # A pixel is dropped when a REQUIRED band is nodata. NDVI series bands may be nodata
+    # (cloudy year/period): they become NaN and Steps 02-03 apply the minimum counts.
+    series = np.array([bool(NDVI_SERIES_PATTERN.match(str(b))) for b in band_names], dtype=bool)
+    req = ~series if series.size == data.shape[0] else np.ones(data.shape[0], dtype=bool)
+    finite = np.isfinite(data.data)
 
     if np.ndim(m) == 0:
         invalid_2d  = np.full((H, W), bool(m), dtype=bool)
-        invalid_2d |= ~np.isfinite(data.data).all(axis=0)
+        invalid_2d |= ~finite[req].all(axis=0)
     elif np.ndim(m) == 2:
         invalid_2d  = m.astype(bool)
-        invalid_2d |= ~np.isfinite(data.data).all(axis=0)
+        invalid_2d |= ~finite[req].all(axis=0)
     else:
-        invalid_2d  = np.any(m, axis=0)
-        invalid_2d |= ~np.isfinite(data.data).all(axis=0)
+        invalid_2d  = np.any(m[req], axis=0)
+        invalid_2d |= ~finite[req].all(axis=0)
+        if series.any():
+            # nodata series values → NaN (the float copy keeps the masked cells out)
+            vals = np.array(data.data, dtype=np.float64, copy=True)
+            vals[series] = np.where(m[series], np.nan, vals[series])
+            data = np.ma.MaskedArray(vals, mask=m)
 
     valid_2d = ~invalid_2d
     if not valid_2d.any():

@@ -29,6 +29,10 @@ Track 1 is unsuitable). Step 05 is never run on an unlocked Reference Area.
 
 import gc
 import importlib.util
+import json
+import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -69,6 +73,70 @@ def load_module(filename: str, name: str):
     mod  = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class PhaseTimer:
+    """Wall time, CPU time and memory per pipeline phase → timings.json in the run folder."""
+
+    def __init__(self):
+        self.rows = []
+        self.t_start = time.perf_counter()
+
+    @staticmethod
+    def _rss_mb():
+        try:
+            import psutil
+            return psutil.Process().memory_info().rss / 1_048_576
+        except Exception:
+            return None
+
+    @staticmethod
+    def _peak_mb():
+        try:
+            import resource
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return peak / 1024.0 if os.name != "darwin" else peak / 1_048_576
+        except Exception:
+            return None
+
+    def run(self, phase, fn, rows=None):
+        print(f"\n[timer] {phase} …")
+        t0, c0, m0 = time.perf_counter(), time.process_time(), self._rss_mb()
+        try:
+            out = fn()
+            status = "ok"
+            return out
+        except Exception as exc:
+            status = f"error: {type(exc).__name__}: {exc}"
+            raise
+        finally:
+            row = {"phase": phase, "status": status,
+                   "wall_s": round(time.perf_counter() - t0, 3),
+                   "cpu_s": round(time.process_time() - c0, 3),
+                   "rss_start_mb": m0, "rss_end_mb": self._rss_mb(),
+                   "peak_rss_mb_process": self._peak_mb()}
+            self.rows.append(row)
+            print(f"[timer] {phase}: {row['wall_s']:.1f} s wall, {row['cpu_s']:.1f} s CPU, "
+                  f"RSS {row['rss_end_mb'] or 0:.0f} MB ({status})")
+
+    def add_rows(self, phase, **counts):
+        for r in reversed(self.rows):
+            if r["phase"] == phase:
+                r.update(counts)
+                break
+
+    def write(self, run_root):
+        if not run_root:
+            return None
+        doc = {"timestamp_utc": datetime.now(timezone.utc).isoformat(),
+               "total_wall_s": round(time.perf_counter() - self.t_start, 3),
+               "cpu_count": os.cpu_count(), "phases": self.rows}
+        p = Path(run_root) / "timings.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2, default=str)
+        print(f"[timer] total {doc['total_wall_s']:.1f} s → {p}")
+        return p
 
 
 def main(run_step_05: bool = True,
@@ -120,15 +188,19 @@ def main(run_step_05: bool = True,
     # Builds the list of base directories from the single CONFIG path
     _base_dirs = [base_dir] if base_dir else []
 
+    timer = PhaseTimer()
+
     # ── STEP 01 ───────────────────────────────────────────────────────
-    proj_df, donor_df, meta, out01 = s01.run_extraction(
+    proj_df, donor_df, meta, out01 = timer.run("01_extract", lambda: s01.run_extraction(
         base_dirs=_base_dirs,
         donor_extent_km=donor_extent_km,
         run_id_base=run_id_base,
         fnf_shapefile=fnf_shapefile,
         eligible_shapefile=eligible_shapefile,
         use_eligibility=use_eligibility,
-    )
+    ))
+    timer.add_rows("01_extract", project_rows=int(len(proj_df)), donor_rows=int(len(donor_df)))
+    run_root = Path(out01).parent
 
     # RAM protection: Step 02 re-reads the donor from disk with only the
     # necessary columns + stratified cap. No need to keep it in RAM.
@@ -138,14 +210,23 @@ def main(run_step_05: bool = True,
     # ── STEP 02 ───────────────────────────────────────────────────────
     # base_dirs=[out01] → finds donor_pixels_raw.parquet in the dir
     # isolated for this extent. No logic change.
-    matched_df, weights, imp_df, smd_df, figs02, out02 = s02.run_matching_step(
-        base_dirs=[out01], proj_df=proj_df, donor_df=None, meta=meta,
-    )
+    try:
+        matched_df, weights, imp_df, smd_df, figs02, out02 = timer.run(
+            "02_matching", lambda: s02.run_matching_step(
+                base_dirs=[out01], proj_df=proj_df, donor_df=None, meta=meta))
+    except Exception:
+        timer.write(run_root)
+        raise
+    timer.add_rows("02_matching", pairs=int(len(matched_df)))
 
     # ── STEP 03 ───────────────────────────────────────────────────────
-    all_pairs, twin_pixels, twin_report, figs03, out03 = s03.run_twin_test(
-        base_dirs=[out02], matched_df=matched_df, proj_df=proj_df, meta=meta,
-    )
+    try:
+        all_pairs, twin_pixels, twin_report, figs03, out03 = timer.run(
+            "03_pretrend", lambda: s03.run_twin_test(
+                base_dirs=[out02], matched_df=matched_df, proj_df=proj_df, meta=meta))
+    except Exception:
+        timer.write(run_root)
+        raise
 
     del proj_df
     gc.collect()
@@ -153,10 +234,10 @@ def main(run_step_05: bool = True,
     # ── STEP 04 ───────────────────────────────────────────────────────
     # Blocked (RuntimeError) unless matching_valid and twin_test_compliant.
     try:
-        bounds_gdf, mon_gdf, fig04, out04, manifest = s04.run_reference_area_lock(
-            base_dirs=[out03], passed_df=twin_pixels, meta=meta,
-            twin_report=twin_report,
-        )
+        bounds_gdf, mon_gdf, fig04, out04, manifest = timer.run(
+            "04_lock", lambda: s04.run_reference_area_lock(
+                base_dirs=[out03], passed_df=twin_pixels, meta=meta,
+                twin_report=twin_report))
         lock_error = None
     except RuntimeError as exc:
         print(f"\n[STOP] Reference Area NOT locked: {exc}")
@@ -203,6 +284,7 @@ def main(run_step_05: bool = True,
         if lock_error is None:
             print(f"\n[STOP] Stopped after Step 04. "
                   f"Step 05 requires the carbon stock change data.")
+        summary["timings_file"] = str(timer.write(run_root))
         return {
             "01_extract":        out01,
             "02_matching":       out02,
@@ -216,8 +298,8 @@ def main(run_step_05: bool = True,
     if outputs_dirname is not None:
         s05.OUTPUTS_DIRNAME = outputs_dirname
     # Step 05 returns 6 values: control_pixels, project_pixels, summary, report, figs, out_dir
-    control_pixels, project_pixels, ci_summary, report, fig05, out05 = \
-        s05.run_baseline_ci_uncbsl()
+    control_pixels, project_pixels, ci_summary, report, fig05, out05 = timer.run(
+        "05_baseline", lambda: s05.run_baseline_ci_uncbsl())
 
     # STARR v1.0 Eq. 3: BR_unadj = ΔC_BSL × A × T(Phase 2 years) × 44/12;
     # BR_crediting = BR_unadj × (1 + UNC_BSL) (Eq. 5, §7.6.1). Absolute tCO2e.
@@ -235,6 +317,7 @@ def main(run_step_05: bool = True,
     summary["uncbsl_status"]              = ci_summary.get("uncbsl_status")
     summary["step05_compliance_issues"]   = ci_summary.get("compliance_issues")
     summary["out05"]                      = str(out05)
+    summary["timings_file"]               = str(timer.write(run_root))
 
     return {
         "01_extract":          out01,

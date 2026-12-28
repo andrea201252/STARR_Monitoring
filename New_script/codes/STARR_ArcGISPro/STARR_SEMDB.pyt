@@ -191,7 +191,7 @@ class STARRBaselineTool(object):
         add("donor_extent_km", "Donor extent around PA edge", "GPString", "full",
             optional=True, filter_list=["full", "5", "10", "20", "30", "40", "50", "60"])
         # matching parameters
-        add("k_neighbours", "Matching ratio k (PSM, with replacement) — part of the pre-registered spec", "GPLong", 10, optional=True)
+        add("k_neighbours", "Matching ratio k (PSM, with replacement) — part of the pre-registered spec", "GPLong", 1, optional=True)
         add("knn_query_candidates", "PS candidates screened per activity pixel", "GPLong", 150, optional=True)
         add("n_donor_sample", "Donor sample cap (0 = all)", "GPLong", 800000, optional=True)
         # spatialised Reference Area (Step 04)

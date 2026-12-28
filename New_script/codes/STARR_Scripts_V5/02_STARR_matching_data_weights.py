@@ -56,6 +56,7 @@ import gc
 import os
 import sys
 import json
+import re
 import time
 from pathlib import Path
 from datetime import datetime, timezone
@@ -280,7 +281,7 @@ def drop_invalid_covariate_rows(df, name, verbose=True):
     keep = pd.Series(True, index=df.index)
     if "SOC_g_kg" in df.columns:
         keep &= (df["SOC_g_kg"] > MIN_VALID_SOC)
-    for c in [c for c in df.columns if str(c).startswith("NDVI_") and c != "NDVI_slope_5yr"]:
+    for c in [c for c in df.columns if re.match(r"^NDVI\d?_(\d{4}|t0)$", str(c))]:
         keep &= df[c].between(-1.0, 1.0) | df[c].isna()
     out = df[keep].reset_index(drop=True)
     if verbose and n0 - len(out) > 0:

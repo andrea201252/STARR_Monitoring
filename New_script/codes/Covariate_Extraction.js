@@ -1,6 +1,6 @@
 // ============================================================
 // GOLD STANDARD STARR – Track 1 SEMDB
-// RASTER-FIRST PIPELINE — v10, aligned with STARR v1.0 (GS4GG PAA M400-20, 23/12/2026)
+// RASTER-FIRST PIPELINE — v11, aligned with STARR v1.0 (GS4GG PAA M400-20, 23/12/2026)
 //
 // GEE export strategy: export ALL pixels with valid covariates and
 // non-permanent-water. The forest/non-forest filter and eligible areas are
@@ -13,11 +13,27 @@
 //   Mean annual precipitation (WorldClim)              precip_mm_yr     SMD
 //   Level-3 ecoregion (RESOLVE ECO_ID)                 ecoregion        exact
 //   Tenure status (project layer)                      tenure           exact
-//   NDVI of the 5 years before the start date          NDVI_YYYY        equivalence + pre-trend
-//   Latest pre-start NDVI, 5-year slope                NDVI_t0, NDVI_slope_5yr   SMD
-//   Land-use / woody vegetation type before the start  woody_class      exact
-//   Woody structure before the start                   canopy_height_m  SMD
+//   NDVI of the 5 years before the start date          NDVI_YYYY        equivalence (Table 11)
+//   NDVI, 2-year composites over the 10 years before   NDVI2_YYYY       pre-trend test (Step 03)
+//   Latest pre-start NDVI                              NDVI_t0          PS + SMD
+//   5-year NDVI slope                                  NDVI_slope_5yr   diagnostic only, NOT in the PS
+//   Land cover x canopy-height stratum (WorldCover     woody_class      exact (stratification only)
+//     2021, or GLC_FCS30D for starts up to 2021,       landcover_fine, chm_mean_m: audit only
+//     x Meta/WRI 1 m CHM height class)
 //   Additional: soil carbon, distance to roads         SOC_g_kg, dist_roads_km   SMD
+//
+// NEW IN v11 (thread "Rivedere la pipeline e testarla su dati reali", 2026-12-28):
+//   - Pre-trend test over PRETREND_YEARS = 10 pre-start years, one 2-year composite every
+//     2 years (NDVI2_<last year of the pair>). Those years are not used by the matching,
+//     except through NDVI_t0 and the Table 11 5-year mean, so the test is no longer circular.
+//   - NDVI_slope_5yr stays as an audit band but is no longer a propensity-score covariate.
+//   - Dynamic World removed (Andrea: not accurate enough for African landscapes). Woody
+//     stratum = land-cover group x Meta/WRI canopy-height class. Land cover = the project's
+//     own supervised LULC classification of the year before the start (default); global maps
+//     (WorldCover 2021, or GLC_FCS30D for starts up to 2021) only for tests. The CHM is used only
+//     to stratify, never as a continuous covariate.
+//   - Landsat 9 on, scene cloud filter 70% (pixel QA masks the clouds), QA cirrus and
+//     dilated-cloud bits masked.
 //
 // NEW IN v10:
 //   - START_DATE: no covariate uses images acquired on or after the activity start
@@ -47,7 +63,14 @@ var T0_YEAR     = 2025;
 // Activity start date, 'YYYY-MM-DD', in T0_YEAR. If empty, 1 January of T0_YEAR is
 // used, so that nothing observed during T0_YEAR enters the covariates.
 var START_DATE  = '';
-var TREND_YEARS = 5;
+// Table 11 vegetation history: annual NDVI of the MATCH_YEARS years before the start.
+var MATCH_YEARS = 5;
+// Pre-trend test (Step 03, §7.3.4.9-10): PRETREND_YEARS before the start, one composite
+// every PRETREND_STEP_YEARS years (decided by Andrea on 2026-12-28: 10 years, every 2 years).
+var PRETREND_YEARS      = 10;
+var PRETREND_STEP_YEARS = 2;
+// A pixel needs at least this many valid 2-year composites (out of PRETREND_YEARS / step).
+var MIN_VALID_PERIODS   = 4;
 var SCALE_M     = 30;
 
 var RUN_ID        = 'Muraca_Caia_2025_buf50km_STARRv1_v10_raster';
@@ -67,25 +90,81 @@ var TENURE_IS_IMAGE = false;
 var TENURE_PROPERTY = 'tenure';
 var TENURE_CLASSES  = ['Communal', 'Private', 'State'];
 
-// ── LAND USE AND WOODY VEGETATION BEFORE THE START DATE ──
+// ── LAND COVER AND WOODY STRUCTURE STRATUM (before the start date) ──
 // (§7.3.4.4, §7.3.4.6, Table 11, A1.1.2, A1.3.4)
-// 'dynamicworld' = dominant class over the WOODY_LOOKBACK_MONTHS before the start date:
-//    1 herbaceous or bare | 2 cropland | 3 shrub | 4 tree | 9 mixed
-//    (built-up, water and snow are dropped). Available from mid-2015.
-// 'asset' = locally validated map (preferred by STARR where it exists): integer
-//    classes in the first band of WOODY_CLASS_ASSET, dated before the start date.
+// 'glc_chm' = land-cover group x canopy-height class, matched exactly in Step 02:
+//    woody_class = 10 x land-cover group + height class (1: < CHM_BREAKS_M[0],
+//    2: between, 3: >= CHM_BREAKS_M[1]); e.g. 42 = shrubland, 2-5 m.
+//    Land cover (Andrea, 2026-12-28), LANDCOVER_SOURCE:
+//      'own'  = DEFAULT and preferred: the project's own supervised LULC classification
+//               (the one built for eligibility), covering the Activity Area AND the whole
+//               donor search zone, dated the year before the start, with its own accuracy
+//               assessment. Codes are mapped to groups with OWN_LULC_GROUPS. Method, classes
+//               and accuracy are pre-registered before the matching.
+//      'auto' = global maps, only for tests or when 'own' is not ready:
+//      - start after WORLDCOVER_YEAR (all current projects but Idiofa): ESA WorldCover 2021,
+//        10 m → dominant class of the 30 m pixel; mixed (group 0) when its share is below
+//        WORLDCOVER_MIXED_SHARE. Groups: 1 cropland (40), 2 tree cover (10), 4 shrubland (20),
+//        5 grassland (30), 6 sparse/bare (60), 7 wetland (90, 95), 9 moss and lichen (100);
+//        dropped: built-up (50), snow (70), water (80).
+//      - older starts (Idiofa, 2018): GLC_FCS30D (Zhang et al. 2024, Landsat 30 m, annual
+//        2000-2022), year before the start date. Groups (PROPOSAL, LCCS codes):
+//      1 cropland (10, 11, 12, 20)        2 open forest (51, 61, 71, 81, 91)
+//      3 closed forest (52, 62, 72, 82, 92)   4 shrubland (120, 121, 122)
+//      5 grassland (130)                   6 sparse vegetation (140, 150, 152, 153)
+//      7 wetland (181-187)                 8 bare (200, 201, 202)
+//      dropped: impervious (190), water (210), ice (220), fill (0, 250)
+//    Canopy height = Meta/WRI 1 m CHM, mean over the 30 m pixel, used ONLY for this
+//    stratification (Andrea, 2026-12-28), never as a continuous covariate.
+//    Dynamic World is not used (Andrea: not accurate enough for African landscapes).
+// 'asset' = locally validated map: integer classes in the first band of WOODY_CLASS_ASSET,
+//    dated before the start date.
 // 'none'  = no band: the evidence must then come from outside the pipeline.
-var WOODY_SOURCE          = 'dynamicworld';
-var WOODY_CLASS_ASSET     = '';
-var WOODY_LOOKBACK_MONTHS = 12;
-// Mixed pixel = the first two classes differ by less than this mean probability.
-// PROPOSAL: fix it in the pre-registration.
-var WOODY_MIXED_MARGIN    = 0.10;
-
-// Canopy height as woody-structure covariate. Exported only if the map is older than
-// T0_YEAR. '' = no band.
-var CANOPY_HEIGHT_ASSET = 'users/nlang/ETH_GlobalCanopyHeight_2020_10m_v1';
-var CANOPY_HEIGHT_YEAR  = 2020;
+var WOODY_SOURCE       = 'glc_chm';
+var WOODY_CLASS_ASSET  = '';
+var LANDCOVER_SOURCE   = 'own';                    // 'own' | 'auto'
+// Own classification: image asset, first band = class code; year of the classification.
+var OWN_LULC_ASSET     = '';
+var OWN_LULC_YEAR      = null;                     // e.g. 2024 for a 2025 start, 2017 for Idiofa
+// Class code of the asset → stratum group (same group numbers as below). Adapt to the
+// legend of the classification; codes not listed (e.g. water, built-up) are dropped.
+var OWN_LULC_GROUPS = [
+  { group: 3, codes: [1] },   // forest
+  { group: 4, codes: [2] },   // shrubland
+  { group: 1, codes: [3] },   // cropland
+  { group: 5, codes: [4] },   // grassland
+  { group: 8, codes: [6] }    // bare soil   (5 = water: dropped)
+];
+var WORLDCOVER_ASSET   = 'ESA/WorldCover/v200';
+var WORLDCOVER_YEAR    = 2021;
+var WORLDCOVER_MIXED_SHARE = 0.6;                  // PROPOSAL: fix in the pre-registration.
+var WORLDCOVER_GROUPS = [
+  { group: 1, codes: [40] }, { group: 2, codes: [10] }, { group: 4, codes: [20] },
+  { group: 5, codes: [30] }, { group: 6, codes: [60] }, { group: 7, codes: [90, 95] },
+  { group: 9, codes: [100] }
+];
+var GLC_ASSET          = 'projects/sat-io/open-datasets/GLC-FCS30D/annual';  // b1 = 2000 ... b23 = 2022
+var GLC_FIRST_YEAR     = 2000;
+var GLC_LAST_YEAR      = 2022;
+var GLC_GROUPS = [
+  { group: 1, codes: [10, 11, 12, 20] },
+  { group: 2, codes: [51, 61, 71, 81, 91] },
+  { group: 3, codes: [52, 62, 72, 82, 92] },
+  { group: 4, codes: [120, 121, 122] },
+  { group: 5, codes: [130] },
+  { group: 6, codes: [140, 150, 152, 153] },
+  { group: 7, codes: [181, 182, 183, 184, 185, 186, 187] },
+  { group: 8, codes: [200, 201, 202] }
+];
+// Meta/WRI 1 m canopy height (Tolan et al. 2024). Imagery 2009-2020, mostly 2018-2020.
+var CHM_ASSET          = 'projects/sat-io/open-datasets/facebook/meta-canopy-height';
+var CHM_LATEST_YEAR    = 2020;
+var CHM_BREAKS_M       = [2, 5];                   // PROPOSAL: fix in the pre-registration.
+// Use the CHM even when its imagery is NOT older than the start date (e.g. Idiofa, start
+// 2018, imagery up to 2020). A1.3.1 asks for pre-start covariates: this is a DEVIATION to
+// justify in the PDD. The export then adds a contamination check (dry-season NDVI change
+// from the last pre-start year to CHM_LATEST_YEAR, Activity Area vs donor, per stratum).
+var ALLOW_POST_START_STRATUM = false;
 
 // ── SOIL ORGANIC CARBON (additional covariate, not in Table 11) ──
 // Image in t/ha. '' = uses the 'SOC' variable of the GEE Imports, if there is one.
@@ -129,7 +208,9 @@ var WATER_OCCURRENCE_THRESHOLD = 60;
 var ROAD_ASSET             = 'projects/sat-io/open-datasets/GRIP4/Africa';
 var ROAD_DISTANCE_SEARCH_M = 50000;
 
-var CLOUD_COVER_MAX = 10;
+// Scene-level filter only: clouds are masked per pixel with QA_PIXEL. 10% left too few
+// scenes in the rainy season.
+var CLOUD_COVER_MAX = 70;
 var MIN_VALID_YEARS = 4;
 
 var EXPORT_CRS = 'EPSG:32736';
@@ -153,8 +234,8 @@ var NDVI_SEASON         = 'growing';   // 'growing' | 'dry' | 'annual'
 //   'median' (robust), 'p90' (near the peak), 'max' (greenest pixel)
 var NDVI_COMPOSITE_STAT = 'median';    // 'median' | 'p90' | 'max'
 
-// Landsat: only L8 on request (L9 disabled).
-var USE_L9 = false;                    // false = only L8 | true = L8 + L9
+// Landsat 8 + 9 (L9 from 2021-10). Same sensor design and Collection 2 scaling.
+var USE_L9 = true;                     // false = only L8 | true = L8 + L9
 
 
 // ────────────────────────────────────────────────────────────
@@ -328,9 +409,11 @@ print('Forest/eligible filters: applied in Python (Step 01) with Drive shapefile
 
 function maskL89_QA(img) {
   var qa  = img.select('QA_PIXEL');
-  var msk = qa.bitwiseAnd(1 << 0).eq(0)
-    .and(qa.bitwiseAnd(1 << 3).eq(0))
-    .and(qa.bitwiseAnd(1 << 4).eq(0));
+  var msk = qa.bitwiseAnd(1 << 0).eq(0)      // fill
+    .and(qa.bitwiseAnd(1 << 1).eq(0))        // dilated cloud
+    .and(qa.bitwiseAnd(1 << 2).eq(0))        // cirrus
+    .and(qa.bitwiseAnd(1 << 3).eq(0))        // cloud
+    .and(qa.bitwiseAnd(1 << 4).eq(0));       // cloud shadow
   return img.updateMask(msk).updateMask(img.select('QA_RADSAT').eq(0));
 }
 
@@ -398,6 +481,19 @@ function compositeNDVI(col) {
 function annualNDVI(k) {
   var w   = preStartWindow(k);
   var col = l89Collection(w.start, w.end, rawDonorSearchGeom);
+  return compositeOrEmpty(col);
+}
+
+// Composite of the seasonal windows of years kOld..kNew before the start (kOld >= kNew).
+function periodNDVI(kOld, kNew) {
+  var col = l89Collection(preStartWindow(kNew).start, preStartWindow(kNew).end, rawDonorSearchGeom);
+  for (var k = kNew + 1; k <= kOld; k++) {
+    col = col.merge(l89Collection(preStartWindow(k).start, preStartWindow(k).end, rawDonorSearchGeom));
+  }
+  return compositeOrEmpty(col);
+}
+
+function compositeOrEmpty(col) {
   var empty = ee.Image.constant(0).toFloat().rename('NDVI')
                .updateMask(ee.Image.constant(0));
   return ee.Image(ee.Algorithms.If(
@@ -410,9 +506,22 @@ function annualNDVI(k) {
 // Pre-start years, oldest first. The band NDVI_<T0-k> holds the k-th year before the
 // start date; its exact dates are printed here and exported in the data-source table.
 var ndviYears = [];
-for (var kYr = TREND_YEARS; kYr >= 1; kYr--) {
+for (var kYr = MATCH_YEARS; kYr >= 1; kYr--) {
   ndviYears.push({ k: kYr, year: T0_YEAR - kYr, band: 'NDVI_' + (T0_YEAR - kYr),
                    window: preStartWindow(kYr) });
+}
+
+// Pre-trend periods, oldest first: years kOld..kNew before the start, band named after the
+// most recent calendar year of the pair (NDVI2_<T0-kNew>).
+if (PRETREND_YEARS % PRETREND_STEP_YEARS !== 0) {
+  throw new Error('PRETREND_YEARS must be a multiple of PRETREND_STEP_YEARS.');
+}
+var trendPeriods = [];
+for (var kOld = PRETREND_YEARS; kOld >= PRETREND_STEP_YEARS; kOld -= PRETREND_STEP_YEARS) {
+  var kNew = kOld - PRETREND_STEP_YEARS + 1;
+  trendPeriods.push({ kOld: kOld, kNew: kNew, year: T0_YEAR - kNew,
+                      band: 'NDVI' + PRETREND_STEP_YEARS + '_' + (T0_YEAR - kNew),
+                      start: preStartWindow(kOld).start, end: preStartWindow(kNew).end });
 }
 
 print('--- Landsat scenes (' + (USE_L9 ? 'L8+L9' : 'only L8')
@@ -421,9 +530,18 @@ ndviYears.forEach(function (n) {
   print(n.band + ' [' + n.window.start + ' → ' + n.window.end + '):',
         l89Collection(n.window.start, n.window.end, rawDonorSearchGeom).size());
 });
-if (ndviYears[0].window.start < '2013-03-18') {
-  gap('Landsat 8 starts on 2013-03-18: the first NDVI window (' + ndviYears[0].window.start +
-      ' → ' + ndviYears[0].window.end + ') is incomplete. Five full pre-start years need Landsat 7.');
+print('--- Landsat scenes per pre-trend period [' + NDVI_SEASON + '] ---');
+trendPeriods.forEach(function (p) {
+  var n = ee.Number(0);
+  for (var k = p.kNew; k <= p.kOld; k++) {
+    n = n.add(l89Collection(preStartWindow(k).start, preStartWindow(k).end, rawDonorSearchGeom).size());
+  }
+  print(p.band + ' [' + p.start + ' → ' + p.end + '):', n);
+});
+if (trendPeriods[0].start < '2013-03-18') {
+  gap('Landsat 8 starts on 2013-03-18: the oldest pre-trend window (' + trendPeriods[0].start +
+      ' → ' + trendPeriods[0].end + ') is incomplete. ' + PRETREND_YEARS +
+      ' pre-start years need harmonised Landsat 7 (not implemented yet).');
 }
 
 
@@ -541,57 +659,90 @@ if (TENURE_ASSET !== '') {
 // 5c. LAND USE, WOODY VEGETATION TYPE AND STRUCTURE (before the start date)
 // ────────────────────────────────────────────────────────────
 
-var woodyWindow = {
-  start: isoDate(START_YMD[0], START_YMD[1] - WOODY_LOOKBACK_MONTHS, START_YMD[2]),
-  end:   START_DATE
-};
-var woodyClass = null;
-if (WOODY_SOURCE === 'dynamicworld') {
-  if (woodyWindow.start < '2015-06-27') {
-    gap('Dynamic World starts on 2015-06-27: the woody_class window (' + woodyWindow.start +
-        ' → ' + woodyWindow.end + ') is not fully covered. Use a local map (WOODY_SOURCE = "asset").');
+var woodyClass = null, landcoverFine = null, chmMean = null;
+var USE_OWN_LULC = LANDCOVER_SOURCE === 'own' && OWN_LULC_ASSET !== '';
+if (LANDCOVER_SOURCE === 'own' && OWN_LULC_ASSET === '') {
+  gap('OWN_LULC_ASSET is empty: the woody stratum uses a global map (WorldCover / GLC_FCS30D), ' +
+      'acceptable only for tests. Set the project\'s own LULC classification of the year before the start.');
+}
+if (USE_OWN_LULC && !(OWN_LULC_YEAR < START_YMD[0])) {
+  throw new Error('OWN_LULC_YEAR must be set and earlier than the start year (' + START_YMD[0] + ').');
+}
+var USE_WORLDCOVER = !USE_OWN_LULC && START_YMD[0] > WORLDCOVER_YEAR;
+var GLC_YEAR = Math.min(START_YMD[0] - 1, GLC_LAST_YEAR);
+var LANDCOVER_LABEL = USE_OWN_LULC ? 'own LULC classification ' + OWN_LULC_YEAR + ' (' + OWN_LULC_ASSET + ')'
+  : USE_WORLDCOVER ? 'ESA WorldCover ' + WORLDCOVER_YEAR : 'GLC_FCS30D ' + GLC_YEAR;
+function groupImage(codesImg, groups) {
+  var img = ee.Image(0);
+  groups.forEach(function (g) {
+    img = img.where(codesImg.remap(g.codes, g.codes.map(function () { return 1; }), 0).eq(1), g.group);
+  });
+  return img;
+}
+// Fixed 30 m grid of the exports (A1.1.2); used to aggregate the 1 m CHM.
+var GRID_30 = { crs: EXPORT_CRS, crsTransform: [SCALE_M, 0, 0, 0, -SCALE_M, 0] };
+if (WOODY_SOURCE === 'glc_chm') {
+  var chmPostStart = CHM_LATEST_YEAR >= START_YMD[0];
+  if (!USE_OWN_LULC && !USE_WORLDCOVER && GLC_YEAR < GLC_FIRST_YEAR) {
+    gap('GLC_FCS30D starts in ' + GLC_FIRST_YEAR + ': no annual land-cover map before ' + START_DATE +
+        '. Use a local map (WOODY_SOURCE = "asset").');
+  } else if (chmPostStart && !ALLOW_POST_START_STRATUM) {
+    gap('The canopy-height imagery (up to ' + CHM_LATEST_YEAR + ') is not older than the start date (' +
+        START_DATE + '): no woody stratum. Check the tile dates, use a local map, or set ' +
+        'ALLOW_POST_START_STRATUM = true (declared deviation).');
+  } else {
+    if (chmPostStart) {
+      gap('DEVIATION (A1.3.1): canopy-height classes from imagery up to ' + CHM_LATEST_YEAR +
+          ', start ' + START_DATE + '. Justify in the PDD and check audit_stratum_contamination_' +
+          RUN_ID + '.csv.');
+    }
+    var lcGroup;
+    if (USE_OWN_LULC) {
+      landcoverFine = ee.Image(OWN_LULC_ASSET).select([0]).rename('landcover_fine').toFloat();
+      lcGroup = groupImage(landcoverFine, OWN_LULC_GROUPS);
+      lcGroup = lcGroup.updateMask(lcGroup.gt(0));
+    } else if (USE_WORLDCOVER) {
+      var WC_CODES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100];
+      var wc10 = ee.ImageCollection(WORLDCOVER_ASSET).first().select(0);
+      var wcArr = ee.Image.cat(WC_CODES.map(function (c) {
+        return wc10.eq(c).rename('wc_' + c).toFloat();
+      })).reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 64 }).reproject(GRID_30).toArray();
+      var wcShare = wcArr.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]);
+      landcoverFine = ee.Image.constant(WC_CODES).toArray()
+        .arrayGet(wcArr.arrayArgmax().arrayGet([0])).rename('landcover_fine').toFloat();
+      var wcDropped = landcoverFine.eq(50).or(landcoverFine.eq(70)).or(landcoverFine.eq(80));
+      lcGroup = groupImage(landcoverFine, WORLDCOVER_GROUPS)
+        .where(wcShare.lt(WORLDCOVER_MIXED_SHARE), 0)       // mixed pixel: height class only
+        .updateMask(wcDropped.not());
+    } else {
+      landcoverFine = ee.ImageCollection(GLC_ASSET).filterBounds(rawDonorSearchGeom).mosaic()
+        .select('b' + (GLC_YEAR - GLC_FIRST_YEAR + 1)).rename('landcover_fine').toFloat();
+      lcGroup = groupImage(landcoverFine, GLC_GROUPS);
+      lcGroup = lcGroup.updateMask(lcGroup.gt(0));
+    }
+    // Meta/WRI 1 m CHM: mean height in the 30 m pixel.
+    var chmCol = ee.ImageCollection(CHM_ASSET);
+    chmMean = chmCol.filterBounds(rawDonorSearchGeom).mosaic()
+      .setDefaultProjection(chmCol.first().projection())
+      .reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 1500, bestEffort: true })
+      .reproject(GRID_30)
+      .rename('chm_mean_m').toFloat();
+    var hClass = ee.Image(1).where(chmMean.gte(CHM_BREAKS_M[0]), 2)
+      .where(chmMean.gte(CHM_BREAKS_M[1]), 3);
+    woodyClass = lcGroup.multiply(10).add(hClass).updateMask(chmMean.mask());
+    print('Land cover: ' + LANDCOVER_LABEL + ' | CHM: Meta/WRI 1 m, classes at', CHM_BREAKS_M, 'm');
   }
-  var dw = ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1')
-    .filterDate(woodyWindow.start, woodyWindow.end)
-    .filterBounds(rawDonorSearchGeom)
-    .select(['water', 'trees', 'grass', 'flooded_vegetation', 'crops',
-             'shrub_and_scrub', 'built', 'bare', 'snow_and_ice'])
-    .mean();
-  var dwGroups = ee.Image.cat([
-    dw.select('grass').add(dw.select('flooded_vegetation')).add(dw.select('bare')),
-    dw.select('crops'),
-    dw.select('shrub_and_scrub'),
-    dw.select('trees'),
-    dw.select('built').add(dw.select('water')).add(dw.select('snow_and_ice'))
-  ]).rename(['herbaceous', 'cropland', 'shrub', 'tree', 'other']).toFloat().toArray();
-  var dwSorted = dwGroups.arraySort();                          // ascending
-  var dwMargin = dwSorted.arrayGet([4]).subtract(dwSorted.arrayGet([3]));
-  var dwTop    = dwGroups.arrayArgmax().arrayGet([0]);          // 0-4, order above
-  woodyClass = dwTop.add(1)
-    .where(dwMargin.lt(WOODY_MIXED_MARGIN), 9)
-    .updateMask(dwTop.neq(4));
 } else if (WOODY_SOURCE === 'asset') {
   if (WOODY_CLASS_ASSET === '') throw new Error('WOODY_SOURCE = "asset" needs WOODY_CLASS_ASSET.');
   woodyClass = ee.Image(WOODY_CLASS_ASSET).select([0]);
 } else if (WOODY_SOURCE !== 'none') {
-  throw new Error("WOODY_SOURCE must be 'dynamicworld', 'asset' or 'none'.");
+  throw new Error("WOODY_SOURCE must be 'glc_chm', 'asset' or 'none'.");
 }
 if (woodyClass !== null) {
   woodyClass = woodyClass.rename('woody_class').toFloat().clip(rawDonorSearchGeom);
 }
-
-var canopyHeight = null;
-if (CANOPY_HEIGHT_ASSET !== '' && CANOPY_HEIGHT_YEAR < T0_YEAR) {
-  var chm = ee.Image(CANOPY_HEIGHT_ASSET).select([0]);
-  canopyHeight = chm.updateMask(chm.gte(0).and(chm.lte(100)))   // 101-255 = flags / nodata
-    .reduceResolution({ reducer: ee.Reducer.mean(), bestEffort: true, maxPixels: 64 })
-    .rename('canopy_height_m').toFloat().clip(rawDonorSearchGeom);
-} else if (CANOPY_HEIGHT_ASSET !== '') {
-  gap('The canopy-height map (' + CANOPY_HEIGHT_YEAR + ') is not older than T0_YEAR (' + T0_YEAR +
-      '): no canopy_height_m band. Provide a map dated before the start date.');
-}
-if (woodyClass === null && canopyHeight === null) {
-  gap('No woody vegetation band. NDVI alone is not accepted (§7.3.4.6, A1.3.4).');
+if (woodyClass === null) {
+  gap('No woody vegetation stratum. NDVI alone is not accepted (§7.3.4.6, A1.3.4).');
 }
 
 
@@ -605,6 +756,12 @@ var ndviT0 = annualNDVI(1).rename('NDVI_t0').toFloat();
 var ndviAnnualStack = ee.Image.cat(ndviYears.map(function (n) {
   return annualNDVI(n.k).rename(n.band).toFloat();
 }));
+
+var ndviPeriodStack = ee.Image.cat(trendPeriods.map(function (p) {
+  return periodNDVI(p.kOld, p.kNew).rename(p.band).toFloat();
+}));
+var ndviPeriodValidCount = ndviPeriodStack.reduce(ee.Reducer.count());
+var ndviPeriodEnoughData = ndviPeriodValidCount.gte(MIN_VALID_PERIODS).rename('ndvi_periods_enough');
 
 var trendCollection = ee.ImageCollection(ndviYears.map(function (n) {
   return ee.Image.constant(1).rename('constant').toFloat()
@@ -627,6 +784,7 @@ var ndviAnnualEnoughData = ndviAnnualValidCount
   .gte(MIN_VALID_YEARS).rename('ndvi_enough_data');
 
 print('Annual NDVI bands:', ndviYears.map(function (n) { return n.band; }));
+print('Pre-trend NDVI bands:', trendPeriods.map(function (p) { return p.band; }));
 
 
 // ────────────────────────────────────────────────────────────
@@ -638,8 +796,8 @@ print('Annual NDVI bands:', ndviYears.map(function (n) { return n.band; }));
 //     exported, tenure, woody_class, canopy height, SOC
 //   - no nodata/null data
 //
-// Note: Step 01 keeps only pixels where EVERY band is valid, so a pixel with one
-// missing NDVI year passes MIN_VALID_YEARS here and is dropped in Python.
+// Note: a missing NDVI year or period is exported as nodata and kept by Step 01 (v11);
+// the minimum numbers of valid years / periods are applied here and in Steps 02-03.
 //
 // Does not include forest/nonforest filter — handled in Python.
 // ────────────────────────────────────────────────────────────
@@ -650,6 +808,7 @@ var pixelAreaHa = ee.Image.pixelArea().divide(10000)
 var covStackCore = ndviT0
   .addBands(ndviSlope)
   .addBands(ndviAnnualStack)
+  .addBands(ndviPeriodStack)
   .addBands(elevation)
   .addBands(slopeDeg)
   .addBands(precip)
@@ -659,16 +818,15 @@ var covStackCore = ndviT0
   .addBands(distRoads)
   .addBands(ndviAnnualValidCount)
   .addBands(pixelAreaHa);
-[soc, tenure, woodyClass, canopyHeight].forEach(function (img) {
+[soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
   if (img !== null) covStackCore = covStackCore.addBands(img);
 });
 covStackCore = covStackCore.clip(rawDonorSearchGeom).toFloat();
 
 // Continuous covariates (SMD in Step 02): used for the statistics below.
-var CONTINUOUS_BANDS = ['NDVI_t0', 'NDVI_slope_5yr', 'elevation', 'slope_deg',
-                        'precip_mm_yr', 'dist_roads_km'];
+// NDVI_slope_5yr is not here: it is no longer a matching covariate (v11).
+var CONTINUOUS_BANDS = ['NDVI_t0', 'elevation', 'slope_deg', 'precip_mm_yr', 'dist_roads_km'];
 if (soc !== null)          CONTINUOUS_BANDS.push('SOC_g_kg');
-if (canopyHeight !== null) CONTINUOUS_BANDS.push('canopy_height_m');
 
 print('Covariate bands:', covStackCore.bandNames());
 
@@ -690,6 +848,7 @@ var hwsdSoilMask = hwsdCode.gt(0)
 var VALIDITY_CHECKS = [
   { name: 'NDVI_t0',        mask: ndviT0.mask() },
   { name: 'NDVI_years>=' + MIN_VALID_YEARS, mask: ndviAnnualEnoughData },
+  { name: 'NDVI_periods>=' + MIN_VALID_PERIODS, mask: ndviPeriodEnoughData },
   { name: 'elevation',      mask: elevation.mask() },
   { name: 'slope_deg',      mask: slopeDeg.mask() },
   { name: 'precip_mm_yr',   mask: precip.mask() },
@@ -700,7 +859,6 @@ var VALIDITY_CHECKS = [
 if (soc !== null)          VALIDITY_CHECKS.push({ name: 'SOC_g_kg',        mask: soc.mask() });
 if (tenure !== null)       VALIDITY_CHECKS.push({ name: 'tenure',          mask: tenure.mask() });
 if (woodyClass !== null)   VALIDITY_CHECKS.push({ name: 'woody_class',     mask: woodyClass.mask() });
-if (canopyHeight !== null) VALIDITY_CHECKS.push({ name: 'canopy_height_m', mask: canopyHeight.mask() });
 
 var validCovMask = VALIDITY_CHECKS.reduce(function (acc, c) {
   return acc.and(c.mask);
@@ -1005,7 +1163,7 @@ var balanceTable = tableFc(CONTINUOUS_BANDS.map(function (b) {
 // (c) Data sources (A1.4.1).
 var LANDSAT_SOURCE = USE_L9 ? 'LANDSAT/LC08 + LC09 /C02/T1_L2' : 'LANDSAT/LC08/C02/T1_L2';
 var NDVI_PROCESSING = NDVI_COMPOSITE_STAT + ' of the ' + NDVI_SEASON + ' window; scenes with ' +
-  'CLOUD_COVER <= ' + CLOUD_COVER_MAX + '%; QA_PIXEL fill, cloud and shadow and saturated pixels masked';
+  'CLOUD_COVER <= ' + CLOUD_COVER_MAX + '%; QA_PIXEL fill, dilated cloud, cirrus, cloud, shadow and saturated pixels masked';
 function source(band, use, provider, dataset, period, resolution, processing, limits) {
   return { band: band, use: use, provider: provider, dataset: dataset, period: period,
            native_resolution: resolution, processing: processing, limitations: limits };
@@ -1014,11 +1172,15 @@ var sourceRows = ndviYears.map(function (n) {
   return source(n.band, 'equivalence test and pre-trend', 'USGS', LANDSAT_SOURCE,
     n.window.start + ' to ' + n.window.end + ' (end excluded)', '30 m', NDVI_PROCESSING,
     'General vegetation index: not evidence of woody condition on its own (A1.4.2)');
-}).concat([
+}).concat(trendPeriods.map(function (p) {
+  return source(p.band, 'pre-trend test (Step 03)', 'USGS', LANDSAT_SOURCE,
+    p.start + ' to ' + p.end + ' (end excluded), ' + PRETREND_STEP_YEARS + ' seasonal windows pooled',
+    '30 m', NDVI_PROCESSING, 'General vegetation index: proxy of the woody-biomass trend (A1.4.2)');
+})).concat([
   source('NDVI_t0', 'continuous', 'USGS', LANDSAT_SOURCE,
     preStartWindow(1).start + ' to ' + preStartWindow(1).end + ' (end excluded)', '30 m',
     NDVI_PROCESSING, 'Same image as NDVI_' + (T0_YEAR - 1)),
-  source('NDVI_slope_5yr', 'continuous', 'USGS', LANDSAT_SOURCE,
+  source('NDVI_slope_5yr', 'audit only (not a PS covariate)', 'USGS', LANDSAT_SOURCE,
     ndviYears[0].window.start + ' to ' + preStartWindow(1).end, '30 m',
     'Linear regression on the annual composites', 'At least ' + MIN_VALID_YEARS + ' valid years'),
   source('elevation', 'continuous, ±200 m', 'NASA / USGS', 'USGS/SRTMGL1_003', '2000-02', '30 m',
@@ -1048,17 +1210,20 @@ if (soc !== null) sourceRows.push(source('SOC_g_kg', 'continuous', 'to be comple
 if (tenure !== null) sourceRows.push(source('tenure', 'exact', 'to be completed', TENURE_ASSET,
   'to be completed', TENURE_IS_IMAGE ? 'raster' : 'vector', tenureLegend,
   'Pixels without tenure information are dropped'));
-if (woodyClass !== null) sourceRows.push(WOODY_SOURCE === 'dynamicworld'
-  ? source('woody_class', 'exact', 'Google / WRI', 'GOOGLE/DYNAMICWORLD/V1',
-      woodyWindow.start + ' to ' + woodyWindow.end + ' (end excluded)', '10 m',
-      'Mean class probability; 1 herbaceous or bare, 2 cropland, 3 shrub, 4 tree, 9 mixed (margin < ' +
-      WOODY_MIXED_MARGIN + '); built-up, water and snow dropped',
-      'Global map: report its local accuracy and support it with imagery or field data (§7.3.4.6)')
+if (woodyClass !== null) sourceRows.push(WOODY_SOURCE === 'glc_chm'
+  ? source('woody_class', 'exact (stratification only)',
+      (USE_OWN_LULC ? 'project' : USE_WORLDCOVER ? 'ESA' : 'Zhang et al. 2024') + ' / Meta and WRI',
+      (USE_OWN_LULC ? OWN_LULC_ASSET : USE_WORLDCOVER ? WORLDCOVER_ASSET : GLC_ASSET) + ' x ' + CHM_ASSET,
+      LANDCOVER_LABEL + '; CHM imagery 2009-' + CHM_LATEST_YEAR + ' (mostly 2018-2020)',
+      (USE_OWN_LULC ? 'native' : USE_WORLDCOVER ? '10 m' : '30 m') + ' and 1 m (CHM mean over 30 m)',
+      '10 x land-cover group + height class (1 < ' + CHM_BREAKS_M[0] + ' m, 2, 3 >= ' + CHM_BREAKS_M[1] +
+      ' m); groups in ' + (USE_OWN_LULC ? 'OWN_LULC_GROUPS' : USE_WORLDCOVER ? 'WORLDCOVER_GROUPS, mixed = group 0 (share < ' +
+      WORLDCOVER_MIXED_SHARE + ')' : 'GLC_GROUPS'),
+      (USE_OWN_LULC ? 'Own classification: report its accuracy assessment; CHM MAE about 2.8 m'
+        : 'Global maps (CHM MAE about 2.8 m' + (USE_WORLDCOVER ? '' : '; GLC_FCS30D overall accuracy 80.88%') +
+          '): check local accuracy with high-resolution imagery or field data') + ' (§7.3.4.6)')
   : source('woody_class', 'exact', 'to be completed', WOODY_CLASS_ASSET, 'to be completed',
       'to be completed', 'Class codes of the source map', 'to be completed'));
-if (canopyHeight !== null) sourceRows.push(source('canopy_height_m', 'continuous', 'to be checked',
-  CANOPY_HEIGHT_ASSET, String(CANOPY_HEIGHT_YEAR), '10 m (default ETH map)', 'Mean over the 30 m pixel',
-  'Modelled height, less reliable for low and sparse vegetation'));
 EXCLUSIONS.forEach(function (e) {
   sourceRows.push(source('exclusion: ' + e.name, 'donor mask', 'see dataset', e.assets.join(' ; '),
     'version of the export date', 'vector', 'Painted on the 30 m grid',
@@ -1069,18 +1234,48 @@ EXCLUSIONS.forEach(function (e) {
 // (d) Run parameters and missing inputs, to keep with the pre-registration (A1.2.1).
 var PARAMETERS = {
   RUN_ID: RUN_ID, PROJECT_ASSET: PROJECT_ASSET, START_DATE: START_DATE, T0_YEAR: T0_YEAR,
-  TREND_YEARS: TREND_YEARS, MIN_VALID_YEARS: MIN_VALID_YEARS, NDVI_SEASON: NDVI_SEASON,
+  MATCH_YEARS: MATCH_YEARS, MIN_VALID_YEARS: MIN_VALID_YEARS, PRETREND_YEARS: PRETREND_YEARS,
+  PRETREND_STEP_YEARS: PRETREND_STEP_YEARS, MIN_VALID_PERIODS: MIN_VALID_PERIODS, NDVI_SEASON: NDVI_SEASON,
   NDVI_COMPOSITE_STAT: NDVI_COMPOSITE_STAT, USE_L9: USE_L9, CLOUD_COVER_MAX: CLOUD_COVER_MAX,
   COUNTRY_NAME: COUNTRY_NAME, CLIP_TO_COUNTRY: CLIP_TO_COUNTRY,
   ECOREGION_NAMES: ECOREGION_NAMES.join(', '),
   MAX_DISTANCE_FROM_PROJECT_KM: MAX_DISTANCE_FROM_PROJECT_KM,
   LMZ_ASSET: LMZ_ASSET !== '' ? LMZ_ASSET : 'missing, provisional ' + CONTROL_EXCLUSION_KM + ' km',
   TENURE_ASSET: TENURE_ASSET !== '' ? TENURE_ASSET : 'missing',
-  WOODY_SOURCE: WOODY_SOURCE, WOODY_LOOKBACK_MONTHS: WOODY_LOOKBACK_MONTHS,
-  WOODY_MIXED_MARGIN: WOODY_MIXED_MARGIN, CANOPY_HEIGHT_YEAR: CANOPY_HEIGHT_YEAR,
+  WOODY_SOURCE: WOODY_SOURCE, LANDCOVER_SOURCE: LANDCOVER_SOURCE, LANDCOVER: LANDCOVER_LABEL,
+  WORLDCOVER_MIXED_SHARE: WORLDCOVER_MIXED_SHARE, CHM_ASSET: CHM_ASSET,
+  ALLOW_POST_START_STRATUM: ALLOW_POST_START_STRATUM,
+  CHM_BREAKS_M: CHM_BREAKS_M.join(', '),
   DONOR_EXCLUSION_NONE_FOUND: DONOR_EXCLUSION_NONE_FOUND.join(', ') || 'none declared',
   EXCLUSION_MAP_LEGEND: exclusionLegend, EXPORT_CRS: EXPORT_CRS, SCALE_M: SCALE_M, NODATA: NODATA
 };
+// (e) Post-start stratum contamination check (only with ALLOW_POST_START_STRATUM).
+// Mean change of dry-season NDVI (May-Sep) from the last pre-start year to CHM_LATEST_YEAR,
+// per woody stratum, Activity Area vs donor. A much larger change in the Activity Area means
+// the stratum map already reflects the activity there.
+var contaminationRows = null;
+if (ALLOW_POST_START_STRATUM && woodyClass !== null && CHM_LATEST_YEAR >= START_YMD[0]) {
+  var dryNDVI = function (y) {
+    return compositeOrEmpty(l89Collection(isoDate(y, 5, 1), isoDate(y, 10, 1), rawDonorSearchGeom));
+  };
+  var dNdvi = dryNDVI(CHM_LATEST_YEAR).subtract(dryNDVI(START_YMD[0] - 1)).rename('dNDVI');
+  var byStratum = function (mask, geom, group) {
+    var d = ee.List(dNdvi.addBands(woodyClass).updateMask(mask).reduceRegion({
+      reducer: ee.Reducer.mean().combine({ reducer2: ee.Reducer.count(), sharedInputs: true })
+        .group({ groupField: 1, groupName: 'woody_class' }),
+      geometry: geom, scale: AUDIT_SCALE_M, maxPixels: 1e13, bestEffort: true, tileScale: 4
+    }).get('groups'));
+    return ee.FeatureCollection(d.map(function (g) {
+      g = ee.Dictionary(g);
+      return ee.Feature(null, { group: group, woody_class: g.get('woody_class'),
+        dNDVI_mean: g.get('mean'), n_cells: g.get('count'),
+        from_year: START_YMD[0] - 1, to_year: CHM_LATEST_YEAR });
+    }));
+  };
+  contaminationRows = byStratum(projectValidMask, projectGeom, 'activity')
+    .merge(byStratum(donorValidMask, donorExportGeom, 'donor'));
+}
+
 var parameterRows = Object.keys(PARAMETERS).map(function (key) {
   return { type: 'parameter', name: key, value: String(PARAMETERS[key]) };
 }).concat(GAPS.map(function (g, i) {
@@ -1096,7 +1291,10 @@ var parameterRows = Object.keys(PARAMETERS).map(function (key) {
     cols: ['band', 'use', 'provider', 'dataset', 'period', 'native_resolution', 'processing',
            'limitations'] },
   { prefix: 'run_parameters_',     fc: tableFc(parameterRows), cols: ['type', 'name', 'value'] }
-].forEach(function (t) {
+].concat(contaminationRows === null ? [] : [
+  { prefix: 'audit_stratum_contamination_', fc: contaminationRows,
+    cols: ['group', 'woody_class', 'dNDVI_mean', 'n_cells', 'from_year', 'to_year'] }
+]).forEach(function (t) {
   Export.table.toDrive({
     collection: t.fc,
     description: 'STARR_' + t.prefix + RUN_ID,
@@ -1135,11 +1333,11 @@ if (MAP_PREVIEW) {
     LMZ_ASSET !== '' ? 'PA + Leakage Monitoring Zone' : 'Provisional exclusion ' + CONTROL_EXCLUSION_KM + ' km', false);
   Map.addLayer(donorExclusionMask.selfMask().clip(donorExportGeom), { palette: ['cc00cc'] }, 'Donor exclusions', false);
   if (woodyClass !== null) {
-    Map.addLayer(woodyClass, { min: 1, max: 9, palette: ['ffe08a', 'e08a00', 'a6c36f', '1b7837', '1b7837', '1b7837', '1b7837', '1b7837', 'bbbbbb'] }, 'Woody class', false);
+    Map.addLayer(woodyClass.randomVisualizer(), {}, 'Woody stratum (' + LANDCOVER_LABEL + ' x CHM)', false);
   }
   Map.addLayer(permanentWaterMask.selfMask(), { palette: ['0000ff'] }, 'Permanent water', false);
   Map.addLayer(ndviAnnualValidCount.clip(rawDonorSearchGeom), {
-    min: 0, max: TREND_YEARS, palette: ['red','orange','yellow','lime','green']
+    min: 0, max: MATCH_YEARS, palette: ['red','orange','yellow','lime','green']
   }, 'NDVI valid years', true);
   Map.addLayer(validCovMask.selfMask(),    { palette: ['00aaff'] }, 'Valid covariates', false);
   Map.addLayer(projectValidMask.selfMask(), { palette: ['ff2200'] }, 'Project → export', true);
@@ -1149,5 +1347,5 @@ if (MAP_PREVIEW) {
 }
 
 // ============================================================
-// END v10
+// END v11
 // ============================================================

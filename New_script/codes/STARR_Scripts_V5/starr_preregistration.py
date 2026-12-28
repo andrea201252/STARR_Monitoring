@@ -44,7 +44,7 @@ from scipy import stats
 
 METHODOLOGY_REF = "GS4GG PAA M400-20 STARR v1.0 (23/12/2026), Track 1 SEMDB (Section 7.3.4, Annex 1)"
 SPEC_FILENAME = "matching_specification.json"
-SPEC_VERSION = "starr-v1.0-track1-spec-1"
+SPEC_VERSION = "starr-v1.0-track1-spec-2"
 
 # ════════════════════════════════════════════════════════════════════════
 # DEFAULT PRE-REGISTERED SPECIFICATION
@@ -82,7 +82,10 @@ DEFAULT_SPEC = {
         "reference": "Austin (2011) Multivariate Behavioral Research 46(3):399-424",
         "ps_model": "logistic_regression_irls",
         "ps_covariates": "all_continuous_from_step01",  # or an explicit list
-        "ps_covariates_excluded": ["pixel_area_ha", "ndvi_valid_years"],
+        # NDVI_slope_5yr is excluded: matching on the pre-activity slope would make the
+        # Step 03 pre-trend test pass by construction (spec-2, 2026-12-28).
+        "ps_covariates_excluded": ["pixel_area_ha", "ndvi_valid_years", "NDVI_slope_5yr",
+                                   "landcover_fine", "chm_mean_m"],
         "transformations": "z-score standardisation of each PS covariate",
         "ps_ridge_lambda": 1e-6,
         "score_scale": "logit_propensity_score",
@@ -127,10 +130,18 @@ DEFAULT_SPEC = {
         "woody_structure_evidence": "external documentation required (woody-cover / canopy-height map, high-res imagery, field data)",
     },
     "pre_trend": {
-        # §7.3.4.9-10 / A1.3.5
-        "variable_prefix": "NDVI_",              # set to e.g. "AGB_" if annual woody-biomass bands exist
-        "min_years": 5,
-        "min_valid_obs_per_unit": 4,
+        # §7.3.4.9-10 / A1.3.5. Decided by Andrea (2026-12-28): 10 pre-start years, one
+        # 2-year NDVI composite every 2 years (GEE bands NDVI2_<last year of the pair>).
+        # The window is longer than the Table 11 5-year matching window, so its first half
+        # was never used by the matching.
+        "variable_prefix": "NDVI2_",             # "NDVI_" = annual series; "AGB_" if annual woody-biomass bands exist
+        "period_years": 2,                       # years per observation of the series
+        "min_years": 10,                         # years covered by the window (STARR minimum: 5)
+        "min_valid_obs_per_unit": 4,             # valid observations (periods) per unit
+        "event_study": True,                     # one difference per period vs the last pre-start period
+        "stratify_report_by": "woody_class",     # diagnostic only: test repeated within each stratum
+        "correlogram_max_km": 10.0,              # diagnostic: spatial correlation of unit slopes
+        "correlogram_pairs": 200_000,
         "min_units_per_group": 30,
         "primary_test": "slope_equivalence_TOST",   # "slope_equivalence_TOST" | "placebo_TOST" | "both"
         # PROPOSAL: +/-0.005 NDVI units per year.
