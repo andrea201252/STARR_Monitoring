@@ -622,6 +622,35 @@ The default approach is pixel-support based. Each accepted matched donor/referen
 
 This avoids creating a smoothed hull that includes unvalidated donor pixels.
 
+Step 04 writes two geometries with two different roles:
+
+| File | What it is | Used for |
+|---|---|---|
+| `reference_area_BOUNDARY.*` | The Reference Area as **one delimited area**, drawn from where the matched pixels fall | Maps, PDD, Reference Area designation (§5.1.2.2) |
+| `reference_area_FINAL.*` | The 30 m cells of the matched pixels only | Baseline ΔC_ref in Step 05 (§7.3.3(e), §7.3.4.11) |
+
+---
+
+## 10.0 Spatialised Reference Area (`starr_reference_boundary.py`)
+
+1. The density of the matched pixels is computed on the raster grid with a Gaussian kernel, weighted by the matching weights.
+2. The core of the area is the land above the density level that encloses 95 % of the matching weight.
+3. Core land enters only if it is an eligible Step 01 donor pixel, and only if its elevation, slope, precipitation, soil, tenure, ecoregion and woody class are within those of the matched pixels. The Activity Area, the Leakage Monitoring Zone, forest and all other masked land stay out, as holes when needed.
+4. Every matched pixel is inside. Those outside the core are kept as their own cell (`zone_type = isolated`). None is dropped after the tests (A1.3.5).
+5. Patches without any matched pixel are discarded.
+
+The land between the matched pixels is reported as `unmatch_ha` and never enters the baseline. The area can have several zones: it is one feature, not a bounding box or a hull.
+
+```python
+RA_BOUNDARY_ENABLED = True
+RA_BOUNDARY_BANDWIDTH_M = None      # None = 500 m (the Step 05 spatial block)
+RA_BOUNDARY_CORE_WEIGHT_PCT = None  # None = 95 %
+```
+
+Fix both values before the lock, because the boundary cannot change for 10 years (§7.3.3(a)). STARR v1.0 does not prescribe how to draw the boundary: the method and the two values are a project choice to justify in the PDD. `reference_area_BOUNDARY_sensitivity.csv` reports the area for 250/500/1000 m and 90/95/99 %. `reference_area_BOUNDARY_balance.csv` compares the Activity Area with the matched pixels and with the whole area.
+
+Step 04 needs `donor_pixels_raw` and `project_pixels_raw` of the same run in `01_extract/`. It stops if matched pixels fall outside the donor pool or inside the Activity Area. The Leakage Monitoring Zone is out only if it was excluded upstream (`LMZ_ASSET` in GEE, or `DONOR_EXCLUSION_SHAPEFILES["leakage_monitoring_zone"]` in Step 01); otherwise a warning is printed and written to the manifest.
+
 ---
 
 ## 10.1 Main Step 04 parameters
@@ -662,7 +691,7 @@ Step 04:
 2. Builds reference points from:
    - `ref_lon`
    - `ref_lat`
-3. Automatically detects an appropriate projected CRS.
+3. Uses the CRS of the Step 01 rasters (automatic UTM zone if they are not projected).
 4. Converts accepted reference pixels into support cells.
 5. Uses native raster bounds if available:
    - `ref_cell_xmin`
@@ -672,7 +701,7 @@ Step 04:
 6. Builds the final reference area geometry.
 7. Exports matched donor pixels.
 8. Exports support cells.
-9. Exports the final locked reference area.
+9. Exports the final locked reference area and the spatialised `reference_area_BOUNDARY`.
 10. Generates monitoring points.
 11. Writes covariate summaries.
 12. Writes the final lock manifest.
@@ -708,6 +737,12 @@ The native-bound method is preferred because it preserves exact raster support.
 
 ```text
 04_reference_area/
+├── reference_area_BOUNDARY.gpkg / .shp / .geojson   (one feature)
+├── reference_area_BOUNDARY_zones.gpkg / .shp / .csv (one feature per zone)
+├── reference_area_BOUNDARY_classes.tif              (1 = matched pixel, 2 = unmatched land)
+├── reference_area_BOUNDARY_map.png
+├── reference_area_BOUNDARY_sensitivity.csv
+├── reference_area_BOUNDARY_balance.csv
 ├── reference_area_FINAL.gpkg
 ├── reference_area_FINAL.shp
 ├── reference_area_FINAL.geojson
@@ -740,6 +775,8 @@ GEE_load_reference_area.js
 Before moving to Step 05, verify:
 
 ```text
+[ ] reference_area_BOUNDARY.shp exists and its map looks right.
+[ ] the Leakage Monitoring Zone was excluded upstream (see the manifest).
 [ ] reference_area_FINAL.gpkg exists.
 [ ] reference_area_FINAL_manifest.json exists.
 [ ] final reference area has non-zero area.

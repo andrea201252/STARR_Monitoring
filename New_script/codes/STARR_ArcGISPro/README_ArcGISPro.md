@@ -29,6 +29,7 @@ Colab step modules:
 - `steps/02_STARR_matching_data_weights.py` — propensity-score matching + balance tests
 - `steps/03_STARR_twin_test_selection.py` — pre-trend slope-equivalence / placebo test
 - `steps/05_STARR_baseline_confidence_interval_UNCBSL.py` — baseline, UNC_BSL
+- `steps/starr_reference_boundary.py` — spatialised Reference Area (Step 04)
 
 Only the **I/O layer** is different: instead of `rasterio` / `geopandas` (not in
 ArcGIS Pro) it uses **GDAL / OGR / pyproj**, which ship inside the ArcGIS Pro
@@ -118,6 +119,15 @@ de-duplicated), for both the reference (donor/control) and the project (PA):
 `reference_grid.shp` / `project_grid.shp` (one square cell per pixel, ±½ pixel),
 plus `reference_points.csv` / `project_points.csv` as fallbacks. Shapefiles are
 written in a short temp folder and moved to the (possibly very long) output path.
+
+`reference_area_BOUNDARY.shp` is the Reference Area as **one delimited area** built from
+the distribution of the matched pixels (`steps/starr_reference_boundary.py`, same code as
+the Colab Step 04). It holds every matched pixel plus the eligible, comparable land between
+them; excluded land stays out. Next to it: `_zones.shp` (one feature per zone),
+`_classes.tif` (1 = matched pixel, 2 = unmatched land), `_map.png`, `_sensitivity.csv` and
+`_balance.csv`. The baseline still uses only the matched pixels. The tool fields *kernel
+bandwidth* (500 m) and *% of matching weight* (95) control the drawing; fix them before the
+lock. Method and limits: section 10.0 of the repository README.
 
 ## Two tools in this toolbox
 
