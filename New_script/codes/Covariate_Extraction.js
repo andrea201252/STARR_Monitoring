@@ -20,7 +20,8 @@
 //   Land cover x canopy-height stratum (WorldCover     woody_class      exact (stratification only)
 //     2021, or GLC_FCS30D for starts up to 2021,       landcover_fine, chm_mean_m: audit only
 //     x Meta/WRI 1 m CHM height class)
-//   Additional: soil carbon, distance to roads         SOC_g_kg, dist_roads_km   SMD
+//   Additional (OFF by default since v11): soil carbon, distance to roads
+//                                                      SOC_g_kg, dist_roads_km   SMD
 //
 // NEW IN v11 (thread "Rivedere la pipeline e testarla su dati reali", 2026-12-28):
 //   - Pre-trend test over PRETREND_YEARS = 10 pre-start years, one 2-year composite every
@@ -34,6 +35,8 @@
 //     to stratify, never as a continuous covariate.
 //   - Donor pool limited to the Activity Area's precipitation range ± DONOR_PRECIP_MARGIN_MM
 //     (with country and ecoregion: the host region is fixed before any classification).
+//   - SOC and distance to roads OFF by default (not in Table 11); TENURE_DECLARED_UNIFORM for
+//     host regions with one documented regime and no tenure layer.
 //   - Landsat 9 on, scene cloud filter 70% (pixel QA masks the clouds), QA cirrus and
 //     dilated-cloud bits masked.
 //
@@ -91,6 +94,12 @@ var TENURE_ASSET    = '';
 var TENURE_IS_IMAGE = false;
 var TENURE_PROPERTY = 'tenure';
 var TENURE_CLASSES  = ['Communal', 'Private', 'State'];
+// Without a tenure layer (the usual case in rural Africa): when the whole host region is under
+// ONE documented regime (e.g. customary/communal land), declare it here. No band is exported;
+// concessions, protected areas and private titles must be masked (DONOR_EXCLUSION_ASSETS),
+// the regime documented with legal sources and community consultation, and Step 02 run with
+// matching.tenure_declared_uniform = true in the specification JSON. Confirm with the VVB.
+var TENURE_DECLARED_UNIFORM = '';   // e.g. 'Communal (customary)'; '' = not declared
 
 // ── LAND COVER AND WOODY STRUCTURE STRATUM (before the start date) ──
 // (§7.3.4.4, §7.3.4.6, Table 11, A1.1.2, A1.3.4)
@@ -168,10 +177,11 @@ var CHM_BREAKS_M       = [2, 5];                   // PROPOSAL: fix in the pre-r
 // from the last pre-start year to CHM_LATEST_YEAR, Activity Area vs donor, per stratum).
 var ALLOW_POST_START_STRATUM = false;
 
-// ── SOIL ORGANIC CARBON (additional covariate, not in Table 11) ──
-// Image in t/ha. '' = uses the 'SOC' variable of the GEE Imports, if there is one.
-// The band keeps the name SOC_g_kg because the Python steps look for it.
-var SOC_ASSET = '';
+// ── ADDITIONAL COVARIATES (not in Table 11) — OFF by default (Andrea, 2026-12-28) ──
+// SOC: image in t/ha (band keeps the name SOC_g_kg because the Python steps look for it).
+var INCLUDE_SOC           = false;
+var SOC_ASSET             = '';
+var INCLUDE_ROAD_DISTANCE = false;
 
 // ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
 // Leakage Monitoring Zone: risk-based polygon delineated under Section 10.4.7-10.4.9
@@ -590,7 +600,8 @@ var precip = ee.Image('WORLDCLIM/V1/BIO')
   .select('bio12').rename('precip_mm_yr').toFloat().clip(rawDonorSearchGeom);
 
 // SOC in t/ha. Mask the nodata/0 so they do not enter the pool as zeros.
-var socSource = SOC_ASSET !== '' ? ee.Image(SOC_ASSET)
+var socSource = !INCLUDE_SOC ? null
+              : SOC_ASSET !== '' ? ee.Image(SOC_ASSET)
               : (typeof SOC !== 'undefined' ? ee.Image(SOC) : null);
 var soc = null;
 if (socSource !== null) {
@@ -598,7 +609,7 @@ if (socSource !== null) {
   soc = socSource.updateMask(socSource.gt(0))
     .rename('SOC_g_kg').toFloat().clip(rawDonorSearchGeom);
 } else {
-  print('SOC not exported: set SOC_ASSET or import an image named SOC (not required by Table 11).');
+  print('SOC not exported (INCLUDE_SOC = ' + INCLUDE_SOC + '; not required by Table 11).');
 }
 
 var hwsdSmu = ee.Image('projects/sat-io/open-datasets/FAO/HWSD_V2_SMU');
@@ -657,9 +668,13 @@ if (TENURE_ASSET !== '') {
   }
   tenure = tenure.selfMask().rename('tenure').toFloat().clip(rawDonorSearchGeom);
   print('Tenure legend:', tenureLegend);
+} else if (TENURE_DECLARED_UNIFORM !== '') {
+  gap('Tenure declared uniform over the host region: "' + TENURE_DECLARED_UNIFORM + '". Document it ' +
+      '(legal sources, community consultation), mask concessions and titled land, set ' +
+      'matching.tenure_declared_uniform = true for Step 02 and confirm with the VVB (Table 11).');
 } else {
   gap('TENURE_ASSET is empty: no tenure band. Table 11 requires the same Tenure Status, ' +
-      'and Step 02 stops without it.');
+      'and Step 02 stops without it. If the host region has one regime, set TENURE_DECLARED_UNIFORM.');
 }
 
 
@@ -823,17 +838,19 @@ var covStackCore = ndviT0
   .addBands(hwsd2)
   .addBands(textureUsda)
   .addBands(ecoregion)
-  .addBands(distRoads)
+
   .addBands(ndviAnnualValidCount)
   .addBands(pixelAreaHa);
-[soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
+[soc, tenure, woodyClass, landcoverFine, chmMean,
+ INCLUDE_ROAD_DISTANCE ? distRoads : null].forEach(function (img) {
   if (img !== null) covStackCore = covStackCore.addBands(img);
 });
 covStackCore = covStackCore.clip(rawDonorSearchGeom).toFloat();
 
 // Continuous covariates (SMD in Step 02): used for the statistics below.
 // NDVI_slope_5yr is not here: it is no longer a matching covariate (v11).
-var CONTINUOUS_BANDS = ['NDVI_t0', 'elevation', 'slope_deg', 'precip_mm_yr', 'dist_roads_km'];
+var CONTINUOUS_BANDS = ['NDVI_t0', 'elevation', 'slope_deg', 'precip_mm_yr'];
+if (INCLUDE_ROAD_DISTANCE) CONTINUOUS_BANDS.push('dist_roads_km');
 if (soc !== null)          CONTINUOUS_BANDS.push('SOC_g_kg');
 
 print('Covariate bands:', covStackCore.bandNames());
@@ -1216,12 +1233,13 @@ var sourceRows = ndviYears.map(function (n) {
     '12 loamy sand, 13 sand', 'Dominant soil of each map unit; licence CC BY-NC-SA 3.0'),
   source('ecoregion', 'exact', 'RESOLVE', 'RESOLVE/ECOREGIONS/2017 (ECO_ID)', '2017', 'vector',
     ECOREGION_NAMES.join(', '), 'None recorded'),
-  source('dist_roads_km', 'continuous', 'GLOBIO / PBL', ROAD_ASSET, 'published 2018', 'vector',
-    'Distance to the nearest road, capped at ' + (ROAD_DISTANCE_SEARCH_M / 1000) + ' km',
-    'Local tracks are often missing'),
   source('permanent water mask', 'mask', 'EC JRC', 'JRC/GSW1_4/GlobalSurfaceWater', '1984-2021',
     '30 m', 'occurrence >= ' + WATER_OCCURRENCE_THRESHOLD + '%', 'None recorded')
 ]);
+if (INCLUDE_ROAD_DISTANCE) sourceRows.push(source('dist_roads_km', 'continuous', 'GLOBIO / PBL',
+  ROAD_ASSET, 'published 2018', 'vector',
+  'Distance to the nearest road, capped at ' + (ROAD_DISTANCE_SEARCH_M / 1000) + ' km',
+  'Local tracks are often missing'));
 if (soc !== null) sourceRows.push(source('SOC_g_kg', 'continuous', 'to be completed',
   SOC_ASSET !== '' ? SOC_ASSET : 'SOC image of the GEE Imports: record its asset id',
   'to be completed', 'to be completed', 'Values <= 0 masked', 'Unit is t/ha despite the band name'));
@@ -1261,6 +1279,8 @@ var PARAMETERS = {
   MAX_DISTANCE_FROM_PROJECT_KM: MAX_DISTANCE_FROM_PROJECT_KM,
   LMZ_ASSET: LMZ_ASSET !== '' ? LMZ_ASSET : 'missing, provisional ' + CONTROL_EXCLUSION_KM + ' km',
   TENURE_ASSET: TENURE_ASSET !== '' ? TENURE_ASSET : 'missing',
+  TENURE_DECLARED_UNIFORM: TENURE_DECLARED_UNIFORM || 'not declared',
+  INCLUDE_SOC: INCLUDE_SOC, INCLUDE_ROAD_DISTANCE: INCLUDE_ROAD_DISTANCE,
   WOODY_SOURCE: WOODY_SOURCE, LANDCOVER_SOURCE: LANDCOVER_SOURCE, LANDCOVER: LANDCOVER_LABEL,
   WORLDCOVER_MIXED_SHARE: WORLDCOVER_MIXED_SHARE, CHM_ASSET: CHM_ASSET,
   ALLOW_POST_START_STRATUM: ALLOW_POST_START_STRATUM,
@@ -1363,7 +1383,9 @@ if (MAP_PREVIEW) {
   Map.addLayer(projectValidMask.selfMask(), { palette: ['ff2200'] }, 'Project → export', true);
   Map.addLayer(donorValidMask.selfMask(),   { palette: ['00aa00'] }, 'Donor → export (pre Python filter)', false);
   Map.addLayer(ndviT0, { min: 0, max: 0.8, palette: ['brown','yellow','darkgreen'] }, 'NDVI T0', false);
-  Map.addLayer(distRoads, { min: 0, max: 20, palette: ['red','yellow','blue'] }, 'Dist roads km', false);
+  if (INCLUDE_ROAD_DISTANCE) {
+    Map.addLayer(distRoads, { min: 0, max: 20, palette: ['red','yellow','blue'] }, 'Dist roads km', false);
+  }
 }
 
 // ============================================================
