@@ -484,3 +484,82 @@ def raster_pixel_area_ha(path):
     if srs_wkt and not is_geo:
         return float(abs(gt[1] * gt[5]) / 10_000.0)
     return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STEP-04 REFERENCE AREA BOUNDARY  (writes the result of starr_reference_boundary)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def write_boundary_files(res, srs_wkt, attrs, out_dir):
+    """
+    reference_area_BOUNDARY.shp (one feature, fields = attrs),
+    reference_area_BOUNDARY_zones.shp (one feature per zone), both EPSG:4326, and
+    reference_area_BOUNDARY_classes.tif on the native grid (1 = matched pixel,
+    2 = unmatched land). Cell edges are exact and holes are kept.
+    """
+    import os
+    _require_gdal()
+    if not srs_wkt:
+        raise RuntimeError("Reference Area boundary: the covariate raster has no CRS.")
+    src = _osr_srs(srs_wkt)
+    lab = np.asarray(res["labels"], dtype=np.int32)
+    ny, nx = lab.shape
+
+    def _raster(driver, path, arr, gdal_type, options=()):
+        ds = gdal.GetDriverByName(driver).Create(path, nx, ny, 1, gdal_type, list(options))
+        ds.SetGeoTransform(res["geotransform"])
+        ds.SetProjection(srs_wkt)
+        band = ds.GetRasterBand(1)
+        band.SetNoDataValue(0)
+        band.WriteArray(arr)
+        return ds
+
+    ds = _raster("GTiff", os.path.join(out_dir, "reference_area_BOUNDARY_classes.tif"),
+                 res["classes"], gdal.GDT_Byte, ["COMPRESS=DEFLATE"])
+    ds.GetRasterBand(1).SetDescription("1=matched_pixel_2=unmatched_land")
+    ds = None
+
+    # Zone raster -> polygons (4-connected rings are always valid).
+    ras = _raster("MEM", "", lab, gdal.GDT_Int32)
+    mem = ogr.GetDriverByName("Memory").CreateDataSource("zones")
+    lyr = mem.CreateLayer("zones", src, ogr.wkbPolygon)
+    lyr.CreateField(ogr.FieldDefn("zone_id", ogr.OFTInteger))
+    band = ras.GetRasterBand(1)
+    gdal.Polygonize(band, band.GetMaskBand(), lyr, 0, [])
+    ct = _osr_ct(srs_wkt, 4326)
+    whole = ogr.Geometry(ogr.wkbMultiPolygon)
+    by_zone = {}
+    for f in lyr:
+        g = f.GetGeometryRef().Clone()
+        g.Transform(ct)
+        whole.AddGeometry(g)
+        by_zone.setdefault(f.GetField(0), ogr.Geometry(ogr.wkbMultiPolygon)).AddGeometry(g)
+    lyr = mem = ras = band = None
+
+    def _shp(name, records):
+        """records: list of (dict of attributes, geometry); fields from the first one."""
+        out = ogr.GetDriverByName("ESRI Shapefile").CreateDataSource(os.path.join(out_dir, name + ".shp"))
+        layer = out.CreateLayer(name, _osr_srs(4326), ogr.wkbPolygon, ["ENCODING=UTF-8"])
+        for k, v in records[0][0].items():
+            if isinstance(v, str):
+                fd = ogr.FieldDefn(k, ogr.OFTString)
+                fd.SetWidth(254)
+            elif isinstance(v, (int, np.integer)):
+                fd = ogr.FieldDefn(k, ogr.OFTInteger)
+            else:
+                fd = ogr.FieldDefn(k, ogr.OFTReal)
+                fd.SetWidth(20)
+                fd.SetPrecision(4)
+            layer.CreateField(fd)
+        for rec, geom in records:
+            feat = ogr.Feature(layer.GetLayerDefn())
+            for i, v in enumerate(rec.values()):
+                feat.SetField(i, v if isinstance(v, str) else
+                              int(v) if isinstance(v, (int, np.integer)) else float(v))
+            feat.SetGeometry(geom)
+            layer.CreateFeature(feat)
+        out = None
+
+    _shp("reference_area_BOUNDARY", [(dict(attrs), whole)])
+    _shp("reference_area_BOUNDARY_zones",
+         [(z, by_zone[int(z["zone_id"])]) for z in res["zones"].to_dict("records")])

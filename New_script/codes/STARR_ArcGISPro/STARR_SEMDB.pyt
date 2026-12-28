@@ -194,6 +194,9 @@ class STARRBaselineTool(object):
         add("k_neighbours", "Matching ratio k (PSM, with replacement) — part of the pre-registered spec", "GPLong", 10, optional=True)
         add("knn_query_candidates", "PS candidates screened per activity pixel", "GPLong", 150, optional=True)
         add("n_donor_sample", "Donor sample cap (0 = all)", "GPLong", 800000, optional=True)
+        # spatialised Reference Area (Step 04)
+        add("ra_bandwidth_m", "Reference Area boundary: kernel bandwidth (m)", "GPDouble", 500.0, optional=True)
+        add("ra_core_weight_pct", "Reference Area boundary: % of matching weight enclosed by the core", "GPDouble", 95.0, optional=True)
         # Step 05
         add("run_step_05", "Run Step 05 (baseline / CI / UNCBSL)", "GPBoolean", True, optional=True)
         add("t0_year", "T0 year", "GPLong", 2018, optional=True)
@@ -279,6 +282,7 @@ class STARRBaselineTool(object):
             s02 = _load("s02", "02_STARR_matching_data_weights.py", _STEPS)
             s03 = _load("s03", "03_STARR_twin_test_selection.py", _STEPS)
             s05 = _load("s05", "05_STARR_baseline_confidence_interval_UNCBSL.py", _STEPS)
+            srb = _load("srb", "starr_reference_boundary.py", _STEPS)
             arcpy.AddMessage("Modules loaded (numpy/scipy only).")
 
             # matching parameters (fresh process — plain attribute set is enough)
@@ -339,8 +343,12 @@ class STARRBaselineTool(object):
             _ms = _read_json(os.path.join(d02, "matching_summary.json"))
             _check_lock_allowed(_ms, twin_report)
             _write_reference_outputs(arcpy, twin_pixels, d04, meta)
+            boundary_info = _write_reference_boundary(
+                arcpy, gio, srb, twin_pixels, donor_df, proj_df, d04, meta, project_name, run_id_full,
+                bandwidth_m=val("ra_bandwidth_m"), core_weight_pct=val("ra_core_weight_pct"))
             manifest = _build_reference_manifest(twin_pixels, meta, project_name, run_id_full,
-                                                 matching_summary=_ms, twin_report=twin_report, d04=d04)
+                                                 matching_summary=_ms, twin_report=twin_report, d04=d04,
+                                                 boundary_info=boundary_info)
             with open(os.path.join(d04, "reference_area_FINAL_manifest.json"), "w") as fh:
                 json.dump(manifest, fh, indent=2, default=str)
             arcpy.AddMessage(f"  Reference pixels (unique) : "
@@ -667,7 +675,8 @@ def _check_lock_allowed(matching_summary, twin_report):
 
 
 def _build_reference_manifest(twin_pixels, meta, project_name, run_id,
-                              matching_summary=None, twin_report=None, d04=None):
+                              matching_summary=None, twin_report=None, d04=None,
+                              boundary_info=None):
     import hashlib
     from datetime import datetime, timezone
     n_unique = None
@@ -700,6 +709,7 @@ def _build_reference_manifest(twin_pixels, meta, project_name, run_id,
             "total_ha": total_ha,
             "validity_years": 10,
         },
+        "reference_area_boundary": boundary_info,
         "baseline_validity_period": {
             "baseline_validity_years": 10,
             "start_year": int(start) if start else None,
@@ -849,6 +859,49 @@ def _write_reference_outputs(arcpy, df, out_dir, meta):
         if plon.size:
             _write_point_shp(arcpy, plon, plat, out_dir, "project_points")
             _write_grid_shp(arcpy, plon, plat, hlon, hlat, out_dir, "project_grid")
+
+
+def _write_reference_boundary(arcpy, gio, srb, df, donor_df, proj_df, out_dir, meta,
+                              project_name, run_id, bandwidth_m=None, core_weight_pct=None):
+    """Reference Area as ONE delimited area (same core as the Colab Step 04):
+    reference_area_BOUNDARY.shp, _zones.shp, _classes.tif, map and CSV tables."""
+    import tempfile as _tf, shutil as _sh
+    res = srb.build_boundary(
+        df, donor_df, proj_df, geographic=bool(meta.get("raster_is_geographic")),
+        continuous=meta.get("continuous_covariates") or [],
+        bandwidth_m=(float(bandwidth_m) if bandwidth_m else None),
+        core_weight_pct=(float(core_weight_pct) if core_weight_pct else None))
+    srb.print_summary(res)
+    info = res["info"]
+    info["leakage_monitoring_zone"] = ("excluded only if LMZ_ASSET was set in the GEE export "
+                                       "or removed by the donor shapefile filters: confirm in the PDD")
+    start = meta.get("t0_year")
+    # Field names within the 10 characters of a shapefile.
+    attrs = {"project": project_name, "run_id": run_id, "area_ha": info["total_ha"],
+             "matched_ha": info["matched_ha"], "unmatch_ha": info["unmatched_ha"],
+             "match_pct": info["matched_share_pct"], "n_matched": info["n_matched_pixels"],
+             "n_core": info["n_zones_core"], "n_isolated": info["n_zones_isolated"],
+             "bandw_m": info["bandwidth_m"], "core_pct": info["core_weight_pct"],
+             "valid_from": int(start) if start else -1, "valid_to": int(start) + 10 if start else -1,
+             "status": "LOCKED"}
+    tmpd = _tf.mkdtemp(prefix="starr_shp_")     # short path, then move (Windows long paths)
+    try:
+        gio.write_boundary_files(res, meta["crs"], attrs, tmpd)
+        for name in ("reference_area_BOUNDARY", "reference_area_BOUNDARY_zones",
+                     "reference_area_BOUNDARY_classes"):
+            if not _move_shp_from_temp(arcpy, tmpd, name, out_dir):
+                raise RuntimeError(f"{name} could not be written to {out_dir}")
+    finally:
+        _sh.rmtree(tmpd, ignore_errors=True)
+    srb.write_tables(res, out_dir)
+    try:
+        import matplotlib.pyplot as _plt
+        _plt.close(srb.plot_map(res, donor_df, proj_df,
+                                os.path.join(out_dir, "reference_area_BOUNDARY_map.png")))
+    except Exception as e:
+        arcpy.AddWarning(f"Reference Area map not drawn ({e}).")
+    arcpy.AddMessage(f"  reference_area_BOUNDARY.shp written ({info['total_ha']:,.1f} ha)")
+    return info
 
 
 def _apply_donor_filters(arcpy, gio, donor_df, proj_df, fnf, eligible, extent_km, messages):

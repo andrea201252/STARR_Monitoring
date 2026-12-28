@@ -25,7 +25,19 @@ STARR v1.0 (GS4GG PAA M400-20, 23/12/2026) requirements implemented here:
     archived with its SHA-256 (§15.7.3); Step 05 re-checks the hashes at each
     verification.
 
+Two geometries, two roles:
+  - reference_area_BOUNDARY : the Reference Area as ONE delimited area, drawn from the
+    weighted density of the matched pixels (starr_reference_boundary.py). It holds
+    every matched pixel plus the eligible, comparable land between them. Use it for
+    maps, the PDD and the §5.1.2.2 designation. It never feeds the baseline.
+  - reference_area_FINAL : the locked cells of the matched pixels only, i.e. the
+    fixed control units on which Step 05 computes ΔC_ref.
+
 Default output:
+  reference_area_BOUNDARY.gpkg/shp/geojson   (one feature)
+  reference_area_BOUNDARY_zones.gpkg/shp/csv (one feature per separate zone)
+  reference_area_BOUNDARY_classes.tif        (1 = matched pixel, 2 = unmatched land)
+  reference_area_BOUNDARY_map.png / _sensitivity.csv / _balance.csv
   reference_area_FINAL.gpkg/shp/geojson
   matched_donor_pixels.gpkg
   reference_area_support_cells.gpkg
@@ -56,6 +68,9 @@ import geopandas as gpd
 from shapely.geometry import Point, box, Polygon, MultiPolygon, GeometryCollection
 from shapely.ops import unary_union
 from shapely.validation import make_valid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import starr_reference_boundary as boundary
 
 
 def _is_notebook():
@@ -101,6 +116,13 @@ EXPORT_MATCHED_POINTS_SHP = True
 EXPORT_MONITORING_POINTS_SHP = True
 EXPORT_NATIVE_MATCHED_CELLS_GPKG = True
 EXPORT_NATIVE_MATCHED_CELLS_SHP = True
+
+# Spatialised Reference Area (reference_area_BOUNDARY). None = module defaults
+# (500 m kernel SD, core enclosing 95% of the matching weight). Fix the values
+# before the lock: the boundary cannot change for 10 years (§7.3.3(a)).
+RA_BOUNDARY_ENABLED = True
+RA_BOUNDARY_BANDWIDTH_M = None
+RA_BOUNDARY_CORE_WEIGHT_PCT = None
 
 CRS_GEO = "EPSG:4326"
 
@@ -225,7 +247,9 @@ def detect_cont_covs(meta, df):
 # GEODATAFRAME / SUPPORT CELLS
 # ================================================================
 
-def make_points_gdf(df):
+def make_points_gdf(df, raster_crs=None):
+    """raster_crs: CRS of the Step 01 rasters. The native cell bounds (ref_cell_*) are
+    in that CRS, so it is the metric CRS of the step whenever it is projected."""
     if {"ref_lon", "ref_lat"}.issubset(df.columns):
         lon_col, lat_col = "ref_lon", "ref_lat"
     elif {"lon", "lat"}.issubset(df.columns):
@@ -252,6 +276,8 @@ def make_points_gdf(df):
         )
 
     crs_m = auto_utm(float(df_u[lon_col].mean()), float(df_u[lat_col].mean()))
+    if raster_crs and gpd.GeoSeries([], crs=raster_crs).crs.is_projected:
+        crs_m = raster_crs
     gdf = gpd.GeoDataFrame(
         df_u,
         geometry=gpd.points_from_xy(df_u[lon_col], df_u[lat_col]),
@@ -554,10 +580,139 @@ def build_native_matched_cells(points_gdf):
     return gpd.GeoDataFrame(rows, geometry=geoms, crs=points_gdf.crs)
 
 # ================================================================
+# SPATIALISED REFERENCE AREA (one delimited area)
+# ================================================================
+
+def _load_step01_table(base_dirs, stem, columns=None):
+    """project_pixels_raw / donor_pixels_raw of the same run (None if not found)."""
+    for b in base_dirs:
+        for d in (Path(b), Path(b).parent / "01_extract"):
+            p = d / f"{stem}.parquet"
+            if p.exists():
+                import pyarrow.parquet as pq
+                cols = columns(pq.ParquetFile(p).schema_arrow.names) if columns else None
+                return pd.read_parquet(p, columns=cols)
+            p = d / f"{stem}.csv"
+            if p.exists():
+                return pd.read_csv(p, usecols=columns(pd.read_csv(p, nrows=0).columns) if columns else None)
+    return None
+
+
+def _load_exclusion_audit(base_dirs):
+    for b in base_dirs:
+        p = Path(b).parent / "01_extract" / "extraction_report.json"
+        if p.exists():
+            with open(p, encoding="utf-8") as fh:
+                return (json.load(fh).get("shapefile_filter_audit") or {}).get("donor_exclusions") or {}
+    return {}
+
+
+def _zone_polygons(res, crs):
+    """Zone raster → one (Multi)Polygon per zone, exact cell edges, holes kept."""
+    from rasterio.features import shapes
+    from rasterio.transform import Affine
+    from shapely.geometry import shape
+    parts = {}
+    lab = res["labels"]
+    # 4-connected rings are always valid; parts of a zone touching at a corner
+    # are collected into the same MultiPolygon.
+    for g, v in shapes(lab, mask=lab > 0, connectivity=4,
+                       transform=Affine.from_gdal(*res["geotransform"])):
+        parts.setdefault(int(v), []).append(shape(g))
+    zones = res["zones"]
+    geoms = [parts[z][0] if len(parts[z]) == 1 else MultiPolygon(parts[z]) for z in zones["zone_id"]]
+    return gpd.GeoDataFrame(zones.copy(), geometry=geoms, crs=crs)
+
+
+def build_and_write_boundary(passed_df, base_dirs, out_dir, meta, donor_df=None, project_df=None):
+    """Builds reference_area_BOUNDARY.* and returns (info for the manifest, files written)."""
+    import rasterio
+    from rasterio.transform import Affine
+    crs = meta.get("crs_src")
+    if not crs:
+        raise RuntimeError("Reference Area boundary: 'crs_src' missing in the Step 01 metadata.")
+    covs = meta.get("continuous_covariates") or []
+    cols = lambda available: boundary.donor_columns(available, covs)
+    if donor_df is None:
+        donor_df = _load_step01_table(base_dirs, "donor_pixels_raw", cols)
+    if project_df is None:
+        project_df = _load_step01_table(base_dirs, "project_pixels_raw", cols)
+    if donor_df is None or project_df is None:
+        raise FileNotFoundError(
+            "Reference Area boundary: donor_pixels_raw / project_pixels_raw of Step 01 not found next to "
+            "the Step 03 folder. They define the land that may enter the area. Re-run Step 01, or set "
+            "RA_BOUNDARY_ENABLED = False to lock the matched pixels only.")
+
+    crs_obj = rasterio.crs.CRS.from_user_input(crs)
+    res = boundary.build_boundary(
+        passed_df, donor_df, project_df, geographic=crs_obj.is_geographic, continuous=covs,
+        bandwidth_m=RA_BOUNDARY_BANDWIDTH_M, core_weight_pct=RA_BOUNDARY_CORE_WEIGHT_PCT)
+    boundary.print_summary(res)
+    info = res["info"]
+    audit = _load_exclusion_audit(base_dirs)
+    info["step01_donor_exclusions"] = audit
+    info["leakage_monitoring_zone"] = (
+        "excluded from the donor pool in Step 01" if "leakage_monitoring_zone" in audit else
+        "no LMZ layer in Step 01: confirm that LMZ_ASSET was set in the GEE export")
+    if "leakage_monitoring_zone" not in audit:
+        print(f"    WARNING — {info['leakage_monitoring_zone']}")
+
+    zones = _zone_polygons(res, crs)
+    polys = [p for g in zones.geometry for p in (g.geoms if g.geom_type == "MultiPolygon" else [g])]
+    start = BASELINE_VALIDITY_START_YEAR or meta.get("t0_year")
+    # Field names within the 10 characters of a shapefile.
+    one = gpd.GeoDataFrame({
+        "project": [meta.get("project_name", "unknown")],
+        "run_id": [meta.get("run_id", "unknown")],
+        "area_ha": [info["total_ha"]],
+        "matched_ha": [info["matched_ha"]],
+        "unmatch_ha": [info["unmatched_ha"]],
+        "match_pct": [info["matched_share_pct"]],
+        "n_matched": [info["n_matched_pixels"]],
+        "n_core": [info["n_zones_core"]],
+        "n_isolated": [info["n_zones_isolated"]],
+        "bandw_m": [info["bandwidth_m"]],
+        "core_pct": [info["core_weight_pct"]],
+        "valid_from": [int(start) if start else -1],
+        "valid_to": [int(start) + int(BASELINE_VALIDITY_YEARS) if start else -1],
+        "status": ["LOCKED"],
+    }, geometry=[MultiPolygon(polys)], crs=crs)
+
+    out_dir = Path(out_dir)
+    files = []
+    for name, gdf in (("reference_area_BOUNDARY", one), ("reference_area_BOUNDARY_zones", zones)):
+        geo = gdf.to_crs(CRS_GEO)
+        for ext, driver in ((".gpkg", "GPKG"), (".shp", "ESRI Shapefile"), (".geojson", "GeoJSON")):
+            if ext == ".geojson" and gdf is zones:
+                continue
+            p = out_dir / f"{name}{ext}"
+            safe_remove(p)
+            geo.to_file(p, driver=driver)
+            files.append(p)
+
+    tif = out_dir / "reference_area_BOUNDARY_classes.tif"
+    cl = res["classes"]
+    with rasterio.open(tif, "w", driver="GTiff", height=cl.shape[0], width=cl.shape[1], count=1,
+                       dtype="uint8", crs=crs_obj, transform=Affine.from_gdal(*res["geotransform"]),
+                       nodata=boundary.CLASS_OUTSIDE, compress="deflate") as dst:
+        dst.write(cl, 1)
+        dst.set_band_description(1, "1=matched_pixel_2=unmatched_land")
+    files.append(tif)
+    files += [out_dir / n for n in boundary.write_tables(res, out_dir)]
+    png = out_dir / "reference_area_BOUNDARY_map.png"
+    fig = boundary.plot_map(res, donor_df, project_df, png)
+    if not _is_notebook():
+        plt.close(fig)
+    files.append(png)
+    return info, files
+
+
+# ================================================================
 # EXPORT + LOCK
 # ================================================================
 
-def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_report, out_dir, crs_m, bounds_method, area_ha, n_in, pct_in, meta, matching_summary=None):
+def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_report, out_dir, crs_m, bounds_method, area_ha, n_in, pct_in, meta, matching_summary=None,
+                    boundary_info=None, boundary_files=()):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     bounds_geo = bounds_gdf.to_crs(CRS_GEO)
@@ -625,10 +780,17 @@ def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_rep
         f"// Area: {area_ha:,.4f} ha\n"
         f"// Bounds method: {bounds_method}\n"
         f"// Load reference_area_FINAL.gpkg/geojson as a GEE asset, then replace the asset path below.\n\n"
+        f"// Matched pixels used by the baseline:\n"
         f"var refArea = ee.FeatureCollection(\"users/YOUR_USER/{safe_proj_name}_reference_area_FINAL\");\n"
         f"print(\"Reference Area ha\", refArea.geometry().area().divide(10000));\n"
         f"Map.addLayer(refArea, {{color: \"orange\"}}, \"GS STARR Locked Reference Area\", true);\n"
         f"Map.centerObject(refArea, 10);\n"
+        + ("" if not boundary_info else
+           f"\n// Reference Area as one delimited area (map only, never sample it for the baseline).\n"
+           f"// Upload reference_area_BOUNDARY.shp as an asset.\n"
+           f"var refBoundary = ee.FeatureCollection(\"users/YOUR_USER/{safe_proj_name}_reference_area_BOUNDARY\");\n"
+           f"Map.addLayer(refBoundary.style({{color: \"1b5e20\", fillColor: \"4caf5055\"}}), {{}}, "
+           f"\"GS STARR Reference Area boundary\", true);\n")
     )
     with open(paths["gee_js"], "w", encoding="utf-8") as f:
         f.write(gee_js)
@@ -636,7 +798,7 @@ def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_rep
     # §15.7.3: archive every file of the fixed Reference Area with its SHA-256,
     # shapefile components included (the coordinates live in .shp, the ids in .dbf).
     sha = {}
-    for p in paths.values():
+    for p in list(paths.values()) + list(boundary_files):
         if not isinstance(p, Path):
             continue
         cands = [p.with_suffix(ext) for ext in SHAPEFILE_SIDECARS] if p.suffix == ".shp" else [p]
@@ -706,6 +868,7 @@ def export_and_lock(bounds_gdf, support_gdf, mon_gdf, points_gdf, df_u, twin_rep
                 "matched_points_shp": str(paths["matched_shp"]) if EXPORT_MATCHED_POINTS_SHP else None,
             },
         },
+        "reference_area_boundary": boundary_info or {"status": "not built (RA_BOUNDARY_ENABLED = False)"},
         "monitoring": {
             "mode": MONITORING_MODE,
             "spacing_m": MONITORING_SPACING_M,
@@ -739,8 +902,12 @@ def load_matching_summary(base_dirs):
 
 
 def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, meta=None,
-                            twin_report=None, verbose=True, matching_summary=None):
+                            twin_report=None, verbose=True, matching_summary=None,
+                            donor_df=None, project_df=None):
     """Returns: bounds_gdf, mon_gdf, fig_diag, out_dir, manifest
+
+    donor_df / project_df: Step 01 tables, read from 01_extract when None. They are
+    used only to draw reference_area_BOUNDARY.
 
     If the twin test is NOT compliant (twin_test_compliant=False in the Step 03 report)
     Step 04 stops: only compliant pixels must be used, there is no override.
@@ -820,7 +987,7 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
         _lat = "ref_lat" if "ref_lat" in passed_df.columns else "lat"
         passed_df = passed_df.copy()
         passed_df["match_weight_total"] = passed_df.groupby([_lon, _lat])["match_weight"].transform("sum")
-    points_gdf, df_u, crs_m, lon_col, lat_col = make_points_gdf(passed_df)
+    points_gdf, df_u, crs_m, lon_col, lat_col = make_points_gdf(passed_df, meta.get("crs_src"))
     print(f"    Coordinates used : {lon_col}, {lat_col}")
     print(f"    Metric CRS       : {crs_m}")
     print(f"    Unique pixels    : {len(points_gdf):,}")
@@ -839,6 +1006,12 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
     mon_gdf = monitoring_points(bounds_gdf, points_gdf, meta)
     print(f"    Monitoring points: {gdf_nrows(mon_gdf):,}")
 
+    boundary_info, boundary_files = None, []
+    if RA_BOUNDARY_ENABLED:
+        print("\n[4b] Spatialised Reference Area (one delimited area)")
+        boundary_info, boundary_files = build_and_write_boundary(
+            passed_df, base_dirs, out_dir, meta, donor_df, project_df)
+
     print("\n[5] Export + Lock")
     paths, manifest, fig_diag = export_and_lock(
         bounds_gdf=bounds_gdf,
@@ -855,12 +1028,16 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
         pct_in=pct_in,
         meta=meta,
         matching_summary=matching_summary,
+        boundary_info=boundary_info,
+        boundary_files=boundary_files,
     )
 
     if verbose:
         print(f"\n{'=' * 60}")
         print("REFERENCE AREA LOCKED")
-        print(f"Area       : {area_ha:,.4f} ha")
+        if boundary_info:
+            print(f"Boundary   : {boundary_info['total_ha']:,.1f} ha (reference_area_BOUNDARY.shp)")
+        print(f"Matched px : {area_ha:,.4f} ha")
         print(f"Method     : {bounds_method}")
         print(f"Monitoring : {gdf_nrows(mon_gdf):,} points")
         print(f"Output     : {out_dir}")

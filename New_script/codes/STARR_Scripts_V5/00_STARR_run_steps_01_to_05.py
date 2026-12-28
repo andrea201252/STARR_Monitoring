@@ -191,6 +191,7 @@ def main(run_step_05: bool = True,
         "reference_area_lock_error": lock_error,
         "reference_area_ha":     float(manifest.get("reference_area_definition", {})
                                        .get("total_ha", 0)),
+        "reference_area_boundary_ha": (manifest.get("reference_area_boundary") or {}).get("total_ha"),
         "baseline_validity_period": manifest.get("baseline_validity_period"),
         "out01": str(out01),
         "out02": str(out02),
