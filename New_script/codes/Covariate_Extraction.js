@@ -33,8 +33,8 @@
 //     own supervised LULC classification of the year before the start (default); global maps
 //     (WorldCover 2021, or GLC_FCS30D for starts up to 2021) only for tests. The CHM is used only
 //     to stratify, never as a continuous covariate.
-//   - Donor pool limited to the Activity Area's precipitation range ± DONOR_PRECIP_MARGIN_MM
-//     (with country and ecoregion: the host region is fixed before any classification).
+//   - Precipitation is checked through SMD < 0.1 only (Table 11); the optional donor cut
+//     DONOR_PRECIP_MARGIN_MM is off by default.
 //   - SOC and distance to roads OFF by default (not in Table 11); TENURE_DECLARED_UNIFORM for
 //     host regions with one documented regime and no tenure layer.
 //   - Landsat 9 on, scene cloud filter 70% (pixel QA masks the clouds), QA cirrus and
@@ -215,11 +215,11 @@ var DONOR_EXCLUSION_NONE_FOUND = [];
 
 var CLIP_TO_COUNTRY = true;
 
-// Host region (§7.3.4.4): donor pixels outside the Activity Area's range of mean annual
-// precipitation, widened by this margin, are excluded (agro-ecological comparability; the
-// country and ecoregion limits are applied to the geometry above). Defined ex ante from the
-// Activity Area only, never tuned on results. null = off. PROPOSAL: fix in the pre-registration.
-var DONOR_PRECIP_MARGIN_MM = 100;
+// Mean annual precipitation: Table 11 sets NO threshold. It asks for the same L3 ecoregion
+// and treats precipitation as a continuous covariate balanced under SMD < 0.1 (Step 02).
+// So no precipitation cut by default. Optional host-region cut (Activity Area range ± margin,
+// mm/yr) only if justified and pre-registered; null = off (default, Andrea 2026-12-28).
+var DONOR_PRECIP_MARGIN_MM = null;
 
 var WATER_OCCURRENCE_THRESHOLD = 60;
 
