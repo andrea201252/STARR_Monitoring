@@ -184,6 +184,14 @@ WRB_TO_TEXTURE = {
     33: "clay",        # Vertisols
 }
 
+# HWSD2 TEXTURE_USDA legend. When the rasters carry this band (Covariate_Extraction.js
+# v10), the texture class is read directly instead of being derived from the soil group.
+USDA_TEXTURE = {
+    1: "clay_heavy", 2: "silty_clay", 3: "clay_light", 4: "silty_clay_loam",
+    5: "clay_loam", 6: "silt", 7: "silt_loam", 8: "sandy_clay", 9: "loam",
+    10: "sandy_clay_loam", 11: "sandy_loam", 12: "loamy_sand", 13: "sand",
+}
+
 WRB_NONDONOR_CODES = {
     12: "Glaciers", 16: "Islands", 31: "Technosols(anthropic)",
     34: "OpenWater", 35: "NoData",
@@ -222,8 +230,17 @@ def wrb_to_texture(code):
         return None
 
 
-def assign_texture(df):
+def assign_texture(df, usda=False):
+    """texture_class from the TEXTURE_USDA band (usda=True) or from WRB2_CODE."""
     df = df.copy()
+    if usda:
+        before = len(df)
+        df["texture_class"] = df["TEXTURE_USDA"].round().map(USDA_TEXTURE)
+        df = df[df["texture_class"].notna()].reset_index(drop=True)
+        print(f"    Texture filter: {before:,} → {len(df):,} px with a USDA texture class")
+        if len(df) == 0:
+            raise RuntimeError("No pixel with a valid TEXTURE_USDA code (1-13).")
+        return df
     if "WRB2_CODE" not in df.columns:
         raise ValueError("WRB2_CODE missing. Check GEE raster Step 01.")
     df["texture_class"] = df["WRB2_CODE"].apply(wrb_to_texture)
@@ -770,9 +787,13 @@ def run_matching_step(base_dirs=None, output_dir=None,
                 "(STARR Table 11: texture, elevation, slope, mean annual precipitation). "
                 "Export them from GEE (Covariate_Extraction.js) and re-run Step 01.")
 
-    print("\n[1] Texture class (WRB2 → texture) and categorical covariates")
-    proj_df = assign_texture(proj_df)
-    donor_df = assign_texture(donor_df)
+    usda = "TEXTURE_USDA" in proj_df.columns and "TEXTURE_USDA" in donor_df.columns
+    texture_source = ("HWSD2 TEXTURE_USDA (USDA texture class of the dominant soil)" if usda else
+                      "dominant texture of the WRB2 soil group (approximate: re-export with TEXTURE_USDA)")
+    print("\n[1] Texture class and categorical covariates")
+    print(f"    Texture source: {texture_source}")
+    proj_df = assign_texture(proj_df, usda)
+    donor_df = assign_texture(donor_df, usda)
 
     compliance_issues = []
     tenure_col = detect_col(proj_df, donor_df, TENURE_COLUMN_CANDIDATES)
@@ -914,6 +935,7 @@ def run_matching_step(base_dirs=None, output_dir=None,
         "ratio_k": int(m["ratio_k"]),
         "replacement": bool(m["replacement"]),
         "exact_strata": strata_cols,
+        "texture_source": texture_source,
         "tenure_treatment": tenure_note,
         "pair_tolerances": tol,
         "activity_units_n": int(len(proj_df)),

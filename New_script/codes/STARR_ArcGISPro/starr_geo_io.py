@@ -192,13 +192,15 @@ def detect_continuous_covariates(band_names):
     """EXACT copy of Colab Step 01 detect_continuous_covariates: continuous
     covariates = all bands except the flag/categorical/bookkeeping ones
     (is_project, is_donor, lon, lat, precip bins, …), the NDVI_<year> / band_<n>
-    series, and WRB2_CODE (which becomes the texture class)."""
+    series, and the soil, tenure, ecoregion and woody-class codes."""
     import re
     skip = {"is_project", "is_donor", "ndvi_valid_years", "pixel_area_ha",
-            "lon", "lat", "precip_bin", "precip_bin_100mm", "precip_bin_250mm"}
+            "lon", "lat", "precip_bin", "precip_bin_100mm", "precip_bin_250mm",
+            # categorical bands: matched exactly in Step 02, never averaged
+            "WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class"}
     skip_pat = re.compile(r"^(NDVI_\d{4}|band_\d+)$")
     return [b for b in band_names
-            if b not in skip and not skip_pat.match(b) and b != "WRB2_CODE"]
+            if b not in skip and not skip_pat.match(b)]
 
 
 def detect_ndvi_year_cols(band_names):

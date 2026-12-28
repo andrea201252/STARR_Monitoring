@@ -356,38 +356,36 @@ Each step writes its outputs into a dedicated subfolder.
 
 The project and donor rasters must contain consistent band names.
 
-Minimum expected bands:
+Bands written by `New_script/codes/Covariate_Extraction.js` (v10, STARR v1.0):
 
-```text
-NDVI_YYYY
-NDVI_t0 or equivalent T0 NDVI band
-SOC_g_kg
-elevation
-slope_deg
-dist_roads_km
-WRB2_CODE
-pixel_area_ha
-lon
-lat
-```
+| Band | Content | Use in Step 02 |
+|---|---|---|
+| `NDVI_YYYY` (5 bands) | NDVI of the 5 years before the start date | equivalence test, pre-trend |
+| `NDVI_t0`, `NDVI_slope_5yr` | latest NDVI before the start date, 5-year slope | SMD |
+| `elevation`, `slope_deg` | SRTM | ±200 m, ±10°, SMD |
+| `precip_mm_yr` | mean annual precipitation | SMD |
+| `TEXTURE_USDA` | USDA texture class of the dominant soil (HWSD2) | exact |
+| `WRB2_CODE` | soil group: removes non-soils; gives the texture class only when `TEXTURE_USDA` is missing | - |
+| `tenure` | tenure status, from the project layer | exact |
+| `ecoregion` | RESOLVE `ECO_ID` | exact |
+| `woody_class` | land use / woody type before the start: 1 herbaceous or bare, 2 cropland, 3 shrub, 4 tree, 9 mixed | exact |
+| `canopy_height_m` | canopy height, only if the map is older than T0 | SMD |
+| `dist_roads_km`, `SOC_g_kg` | additional covariates (`SOC_g_kg` is optional and in t/ha) | SMD |
+| `ndvi_valid_years`, `pixel_area_ha`, `is_project`, `is_donor` | bookkeeping | - |
 
-Common expected covariates:
+No band uses images acquired on or after `START_DATE` (A1.3.1). `NDVI_<T0-k>` is the k-th year before the start date; the exact dates are in `data_sources_<RUN_ID>.csv`.
 
-```text
-NDVI_2013
-NDVI_2014
-NDVI_2015
-NDVI_2016
-NDVI_2017
-NDVI_t0
-elevation
-slope_deg
-precip_mm_yr
-SOC_g_kg
-WRB2_CODE
-dist_roads_km
-pixel_area_ha
-```
+The script also exports:
+
+| File | Content |
+|---|---|
+| `exclusion_map_<RUN_ID>.tif` | donor exclusions by category |
+| `audit_areas_<RUN_ID>.csv` | area lost at each check and exclusion |
+| `audit_balance_<RUN_ID>.csv` | covariate balance before and after the exclusions |
+| `data_sources_<RUN_ID>.csv` | provider, version, dates, resolution, processing, limits of each layer (A1.4.1) |
+| `run_parameters_<RUN_ID>.csv` | parameters of the run and inputs still missing |
+
+Inputs to supply in the script: `START_DATE`, `TENURE_ASSET`, `LMZ_ASSET`, and the third-party carbon, non-carbon planting and local mining layers in `DONOR_EXCLUSION_ASSETS`. The console ends with the list of those still missing.
 
 Project and donor rasters must use the same schema.
 
@@ -409,7 +407,9 @@ NDVI_2016
 NDVI_2017
 ```
 
-`WRB2_CODE` is mandatory because Step 02 maps WRB soil codes to soil texture classes.
+`WRB2_CODE` is mandatory. Step 02 reads the texture class from `TEXTURE_USDA`; without that band it falls back to the dominant texture of the soil group, which is approximate (Acrisols: 55% sandy loam, 43% clay loam).
+
+Categorical codes (`tenure`, `ecoregion`, `woody_class`, `TEXTURE_USDA`, `WRB2_CODE`) never enter the propensity score.
 
 ---
 
@@ -558,7 +558,7 @@ Purpose: build the matched reference set required by STARR v1.0 §7.3.4.5 and A1
 ## 8.1 Main operations
 
 1. Loads the specification (`DEFAULT_SPEC`, or the JSON in `STARR_SPEC_PATH`). If `STARR_REGISTERED_SPEC` points to the registered specification, any difference stops the run.
-2. Loads Activity Area and donor pixels from Step 01; maps `WRB2_CODE` to texture class.
+2. Loads Activity Area and donor pixels from Step 01; reads the texture class from `TEXTURE_USDA` (or maps it from `WRB2_CODE` in older rasters).
 3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, and tenure (tenure can only be skipped if declared uniform, or in a diagnostic run).
 4. Fits a logistic propensity model (IRLS, numpy/scipy only) on all continuous covariates.
 5. Caliper on the logit PS: `0.2 × pooled SD` (Austin 2011) unless a fixed value is registered.
@@ -1229,7 +1229,8 @@ Before running the pipeline:
 [ ] WRB2_CODE exists.
 [ ] Annual NDVI bands follow the format NDVI_YYYY.
 [ ] DONOR_EXTENT_KM is selected intentionally.
-[ ] Tenure layer is available (Table 11 exact match).
+[ ] START_DATE is set in Covariate_Extraction.js.
+[ ] Tenure layer is available (Table 11 exact match) and set as TENURE_ASSET.
 [ ] Leakage Monitoring Zone and donor exclusion layers are set (Step 01 / GEE).
 [ ] The matching specification is reviewed and registered before outcomes are seen.
 [ ] If running Step 05, carbon-stock change data and the carbon-model accuracy (RMSE, bias) are available.
