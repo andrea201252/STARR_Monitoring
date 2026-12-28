@@ -32,6 +32,8 @@
 //     own supervised LULC classification of the year before the start (default); global maps
 //     (WorldCover 2021, or GLC_FCS30D for starts up to 2021) only for tests. The CHM is used only
 //     to stratify, never as a continuous covariate.
+//   - Donor pool limited to the Activity Area's precipitation range ± DONOR_PRECIP_MARGIN_MM
+//     (with country and ecoregion: the host region is fixed before any classification).
 //   - Landsat 9 on, scene cloud filter 70% (pixel QA masks the clouds), QA cirrus and
 //     dilated-cloud bits masked.
 //
@@ -202,6 +204,12 @@ var DONOR_EXCLUSION_ASSETS = {
 var DONOR_EXCLUSION_NONE_FOUND = [];
 
 var CLIP_TO_COUNTRY = true;
+
+// Host region (§7.3.4.4): donor pixels outside the Activity Area's range of mean annual
+// precipitation, widened by this margin, are excluded (agro-ecological comparability; the
+// country and ecoregion limits are applied to the geometry above). Defined ex ante from the
+// Activity Area only, never tuned on results. null = off. PROPOSAL: fix in the pre-registration.
+var DONOR_PRECIP_MARGIN_MM = 100;
 
 var WATER_OCCURRENCE_THRESHOLD = 60;
 
@@ -896,6 +904,16 @@ if (EXCLUDE_PROTECTED_AREAS) {
   }
 });
 
+if (DONOR_PRECIP_MARGIN_MM !== null) {
+  var paPrecip = precip.reduceRegion({ reducer: ee.Reducer.minMax(), geometry: projectGeom,
+    scale: 1000, maxPixels: 1e10, bestEffort: true });
+  var pMin = ee.Number(paPrecip.get('precip_mm_yr_min')).subtract(DONOR_PRECIP_MARGIN_MM);
+  var pMax = ee.Number(paPrecip.get('precip_mm_yr_max')).add(DONOR_PRECIP_MARGIN_MM);
+  print('Donor precipitation band (mm/yr, Activity Area range ± ' + DONOR_PRECIP_MARGIN_MM + '):', pMin, pMax);
+  EXCLUSIONS.push({ name: 'outside_precip_band', code: 64, assets: ['WORLDCLIM/V1/BIO bio12'],
+    mask: precip.lt(pMin).or(precip.gt(pMax)).unmask(0).byte() });
+}
+
 var exclusionCode = paintMask([fcFromGeom(projectExclusionGeom)]);        // 1 = PA + LMZ
 var donorExclusionMask = ee.Image(0).byte();
 EXCLUSIONS.forEach(function (e) {
@@ -1228,6 +1246,7 @@ EXCLUSIONS.forEach(function (e) {
   sourceRows.push(source('exclusion: ' + e.name, 'donor mask', 'see dataset', e.assets.join(' ; '),
     'version of the export date', 'vector', 'Painted on the 30 m grid',
     e.name === 'protected_areas' ? 'Commercial use needs written permission from UNEP-WCMC'
+    : e.name === 'outside_precip_band' ? 'Activity Area range ± ' + DONOR_PRECIP_MARGIN_MM + ' mm/yr'
                                  : 'Check completeness locally'));
 });
 
@@ -1247,6 +1266,7 @@ var PARAMETERS = {
   ALLOW_POST_START_STRATUM: ALLOW_POST_START_STRATUM,
   CHM_BREAKS_M: CHM_BREAKS_M.join(', '),
   DONOR_EXCLUSION_NONE_FOUND: DONOR_EXCLUSION_NONE_FOUND.join(', ') || 'none declared',
+  DONOR_PRECIP_MARGIN_MM: String(DONOR_PRECIP_MARGIN_MM),
   EXCLUSION_MAP_LEGEND: exclusionLegend, EXPORT_CRS: EXPORT_CRS, SCALE_M: SCALE_M, NODATA: NODATA
 };
 // (e) Post-start stratum contamination check (only with ALLOW_POST_START_STRATUM).
