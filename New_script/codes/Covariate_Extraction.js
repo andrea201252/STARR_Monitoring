@@ -695,8 +695,12 @@ if (LANDCOVER_SOURCE === 'own' && OWN_LULC_LIST.length === 0) {
   gap('OWN_LULC_ASSET is empty: the woody stratum uses a global map (WorldCover / GLC_FCS30D), ' +
       'acceptable only for tests. Set the project\'s own LULC classification of the year before the start.');
 }
-if (USE_OWN_LULC && !(OWN_LULC_YEAR < START_YMD[0])) {
-  throw new Error('OWN_LULC_YEAR must be set and earlier than the start year (' + START_YMD[0] + ').');
+if (USE_OWN_LULC && OWN_LULC_YEAR === START_YMD[0] && ALLOW_POST_START_STRATUM) {
+  gap('DEVIATION (A1.3.1): the LULC classification is of the start year ' + OWN_LULC_YEAR +
+      ', not the year before. Allowed only because ALLOW_POST_START_STRATUM = true; justify in the PDD.');
+} else if (USE_OWN_LULC && !(OWN_LULC_YEAR < START_YMD[0])) {
+  throw new Error('OWN_LULC_YEAR must be set and earlier than the start year (' + START_YMD[0] +
+                  '), or equal to it with ALLOW_POST_START_STRATUM = true (documented deviation).');
 }
 var USE_WORLDCOVER = !USE_OWN_LULC && START_YMD[0] > WORLDCOVER_YEAR;
 var GLC_YEAR = Math.min(START_YMD[0] - 1, GLC_LAST_YEAR);
