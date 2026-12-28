@@ -49,7 +49,7 @@ SENSITIVITY_CORE_PCT = (90.0, 95.0, 99.0)
 
 CELL_COLUMNS = ["cell_xmin", "cell_ymin", "cell_xmax", "cell_ymax"]
 ENVELOPE_CONTINUOUS = ["elevation", "slope_deg", "precip_mm_yr"]
-ENVELOPE_CATEGORICAL = ["WRB2_CODE", "tenure", "tenure_status", "Tenure", "TENURE",
+ENVELOPE_CATEGORICAL = ["WRB2_CODE", "TEXTURE_USDA", "tenure", "tenure_status", "Tenure", "TENURE",
                         "ecoregion", "ECO_ID", "eco_id", "ECO_NAME", "eco_name",
                         "woody_class", "woody_cover_class", "lc_woody_class", "woody_type"]
 
