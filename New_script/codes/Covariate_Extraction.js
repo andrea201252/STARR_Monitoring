@@ -134,7 +134,9 @@ var TENURE_DECLARED_UNIFORM = '';   // e.g. 'Communal (customary)'; '' = not dec
 var WOODY_SOURCE       = 'glc_chm';
 var WOODY_CLASS_ASSET  = '';
 var LANDCOVER_SOURCE   = 'own';                    // 'own' | 'auto'
-// Own classification: image asset, first band = class code; year of the classification.
+// Own classification: image asset id, or a LIST of ids (e.g. project area + donor pool
+// tiles, same legend) mosaicked in order (first listed wins where they overlap).
+// First band = class code, 0 = nodata. Year of the classification below.
 var OWN_LULC_ASSET     = '';
 var OWN_LULC_YEAR      = null;                     // e.g. 2024 for a 2025 start, 2017 for Idiofa
 // Class code of the asset → stratum group (same group numbers as below). Adapt to the
@@ -683,8 +685,10 @@ if (TENURE_ASSET !== '') {
 // ────────────────────────────────────────────────────────────
 
 var woodyClass = null, landcoverFine = null, chmMean = null;
-var USE_OWN_LULC = LANDCOVER_SOURCE === 'own' && OWN_LULC_ASSET !== '';
-if (LANDCOVER_SOURCE === 'own' && OWN_LULC_ASSET === '') {
+var OWN_LULC_LIST = (OWN_LULC_ASSET instanceof Array ? OWN_LULC_ASSET : [OWN_LULC_ASSET])
+  .filter(function (a) { return a !== ''; });
+var USE_OWN_LULC = LANDCOVER_SOURCE === 'own' && OWN_LULC_LIST.length > 0;
+if (LANDCOVER_SOURCE === 'own' && OWN_LULC_LIST.length === 0) {
   gap('OWN_LULC_ASSET is empty: the woody stratum uses a global map (WorldCover / GLC_FCS30D), ' +
       'acceptable only for tests. Set the project\'s own LULC classification of the year before the start.');
 }
@@ -693,7 +697,7 @@ if (USE_OWN_LULC && !(OWN_LULC_YEAR < START_YMD[0])) {
 }
 var USE_WORLDCOVER = !USE_OWN_LULC && START_YMD[0] > WORLDCOVER_YEAR;
 var GLC_YEAR = Math.min(START_YMD[0] - 1, GLC_LAST_YEAR);
-var LANDCOVER_LABEL = USE_OWN_LULC ? 'own LULC classification ' + OWN_LULC_YEAR + ' (' + OWN_LULC_ASSET + ')'
+var LANDCOVER_LABEL = USE_OWN_LULC ? 'own LULC classification ' + OWN_LULC_YEAR + ' (' + OWN_LULC_LIST.join(' + ') + ')'
   : USE_WORLDCOVER ? 'ESA WorldCover ' + WORLDCOVER_YEAR : 'GLC_FCS30D ' + GLC_YEAR;
 function groupImage(codesImg, groups) {
   var img = ee.Image(0);
@@ -721,7 +725,11 @@ if (WOODY_SOURCE === 'glc_chm') {
     }
     var lcGroup;
     if (USE_OWN_LULC) {
-      landcoverFine = ee.Image(OWN_LULC_ASSET).select([0]).rename('landcover_fine').toFloat();
+      // Mosaic in listed order: the first asset is on top.
+      landcoverFine = ee.ImageCollection(OWN_LULC_LIST.slice().reverse().map(function (a) {
+        var im = ee.Image(a).select([0]);
+        return im.updateMask(im.gt(0)).rename('landcover_fine').toFloat();
+      })).mosaic().rename('landcover_fine');
       lcGroup = groupImage(landcoverFine, OWN_LULC_GROUPS);
       lcGroup = lcGroup.updateMask(lcGroup.gt(0));
     } else if (USE_WORLDCOVER) {
@@ -1249,7 +1257,7 @@ if (tenure !== null) sourceRows.push(source('tenure', 'exact', 'to be completed'
 if (woodyClass !== null) sourceRows.push(WOODY_SOURCE === 'glc_chm'
   ? source('woody_class', 'exact (stratification only)',
       (USE_OWN_LULC ? 'project' : USE_WORLDCOVER ? 'ESA' : 'Zhang et al. 2024') + ' / Meta and WRI',
-      (USE_OWN_LULC ? OWN_LULC_ASSET : USE_WORLDCOVER ? WORLDCOVER_ASSET : GLC_ASSET) + ' x ' + CHM_ASSET,
+      (USE_OWN_LULC ? OWN_LULC_LIST.join(' + ') : USE_WORLDCOVER ? WORLDCOVER_ASSET : GLC_ASSET) + ' x ' + CHM_ASSET,
       LANDCOVER_LABEL + '; CHM imagery 2009-' + CHM_LATEST_YEAR + ' (mostly 2018-2020)',
       (USE_OWN_LULC ? 'native' : USE_WORLDCOVER ? '10 m' : '30 m') + ' and 1 m (CHM mean over 30 m)',
       '10 x land-cover group + height class (1 < ' + CHM_BREAKS_M[0] + ' m, 2, 3 >= ' + CHM_BREAKS_M[1] +
