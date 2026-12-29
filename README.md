@@ -40,6 +40,7 @@ The workflow is organized into sequential scripts.
 | – | `starr_preregistration.py` | Pre-registered specification (DEFAULT_SPEC) and shared statistics |
 | 03 | `03_STARR_twin_test_selection.py` | Pre-registered pre-trend tests (no pair trimming) |
 | 04 | `04_STARR_reference_area_lock.py` | Final reference area construction and lock |
+| 04b | `STARR_Biomass_Monitoring.ipynb` + `starr_biomass_model.py` | Monitoring only: AGB of the locked pixels at the two dates from GEDI L4A and Satellite Embedding, and the carbon model for Step 05 |
 | 05 | `05_STARR_baseline_confidence_interval_UNCBSL.py` | ΔC_ref, UNC_BSL (Eq. 5), BR_unadj (Eq. 3), BR_crediting |
 | 05 alternative | `05_STARR_baseline_uncertainty.py` | Extended baseline uncertainty + BR calculation variant |
 
@@ -889,6 +890,22 @@ Default carbon fraction:
 ```python
 BIOMASS_TO_CARBON_FRACTION = 0.47
 ```
+
+---
+
+## 11.3b Biomass from GEDI L4A and Satellite Embedding
+
+`New_script/codes/STARR_Biomass_Monitoring.ipynb` runs after Step 04 and calls Step 05 at the end. It reads tables only, never embedding images: GEDI footprints from the vector tables `LARSE/GEDI/GEDI04_A_002`, and the embedding of the locked pixels.
+
+```text
+04b_biomass_monitoring/
+├── AGB_DONOR_<year>_GEDI_EMB.tif, AGB_PROJECT_<year>_GEDI_EMB.tif   (Mg/ha, 30 m, locked pixels only)
+├── carbon_model.joblib, carbon_model_specification.json              (frozen model, SHA-256: A1.5.2)
+├── carbon_model_report.json                                          (Annex 9 table, open issues)
+└── validation_by_*.csv, validation_scatter.png                       (A1.5.3)
+```
+
+The bias correction is already in the rasters, date by date, so `bias_tC_ha` stays `None` in Step 05. Without field plots the report keeps A1.5.5 as an open issue. Values marked `PROPOSAL` in `DEFAULT_BIOMASS_SPEC` must be confirmed before ΔC_ref is examined.
 
 ---
 
