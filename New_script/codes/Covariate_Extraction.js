@@ -58,14 +58,21 @@
 // 0. USER INPUTS
 // ────────────────────────────────────────────────────────────
 
-var PROJECT_ASSET = 'projects/giscentral-gee/assets/Mim_Murraca_Caia/ProjectArea_Muraca';
+// GEE SCRIPT 2 OF 2. Run STARR_GEE_01_HostRegion.js first (same RUN_ID, EXPORT_CRS, SCALE_M)
+// and set the two assets it writes: the covariates are then clipped to the saved host region
+// and the saved exclusion raster, instead of rebuilding buffers, intersections and exclusion
+// masks in every export task. '' = old behaviour (everything built here).
+var HOST_REGION_ASSET = '';   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_host_region_<RUN_ID>'
+var EXCLUSION_ASSET   = '';   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_exclusions_<RUN_ID>'
+
+var PROJECT_ASSET = 'projects/giscentral-gee/assets/Idiofa_lobi/Final_PA_NoPlant_ForGEE';
 
 // RESOLVE 2017 ecoregion(s) that contain the Activity Area. With more than one,
 // Step 02 still matches only inside the same ecoregion.
-var ECOREGION_NAMES = ['Zambezian-Limpopo mixed woodlands'];
-var COUNTRY_NAME    = 'Mozambique';
+var ECOREGION_NAMES = ['Southern Congolian forest-savanna'];
+var COUNTRY_NAME    = 'Democratic Republic of the Congo';
 
-var T0_YEAR     = 2025;
+var T0_YEAR     = 2018;
 // Activity start date, 'YYYY-MM-DD', in T0_YEAR. If empty, 1 January of T0_YEAR is
 // used, so that nothing observed during T0_YEAR enters the covariates.
 var START_DATE  = '';
@@ -79,11 +86,11 @@ var PRETREND_STEP_YEARS = 2;
 var MIN_VALID_PERIODS   = 4;
 var SCALE_M     = 30;
 
-var RUN_ID        = 'Muraca_Caia_2025_buf50km_STARRv1_v10_raster';
-var EXPORT_FOLDER = 'Muraca_Caia_New_V2';
+var RUN_ID        = 'Idiofa_Lobi_2018_STARRv1_v11';
+var EXPORT_FOLDER = 'Idiofa_Lobi_v11';
 
-// Donor search buffer around the PA.
-var MAX_DISTANCE_FROM_PROJECT_KM = 50;
+// Donor search buffer around the PA (ignored when HOST_REGION_ASSET is set: script 1 fixes it).
+var MAX_DISTANCE_FROM_PROJECT_KM = 100;
 
 // ── TENURE (Table 11: matched units share the same Tenure Status) ──
 // Project-specific layer covering the Activity Area AND the donor search zone.
@@ -251,7 +258,7 @@ var WATER_OCCURRENCE_THRESHOLD = 60;
 var CLOUD_COVER_MAX = 70;
 var MIN_VALID_YEARS = 4;
 
-var EXPORT_CRS = 'EPSG:32736';
+var EXPORT_CRS = 'EPSG:32734';   // UTM 34S (Idiofa); Muraca = 'EPSG:32736'
 
 // Nodata value of the exported rasters. Step 01 drops a pixel if any band is nodata.
 var NODATA = -9999;
@@ -449,6 +456,13 @@ var rawDonorSearchGeom = cleanGeom(
 // Does not apply forest/eligible filters — Python handles that with the shapefiles.
 var donorExportGeom = cleanGeom(
   rawDonorSearchGeom.difference(projectExclusionGeom, ee.ErrorMargin(100)));
+
+if (HOST_REGION_ASSET !== '') {
+  var hostFc = ee.FeatureCollection(HOST_REGION_ASSET);
+  rawDonorSearchGeom = hostFc.filter(ee.Filter.eq('zone', 'search')).geometry();
+  donorExportGeom    = hostFc.filter(ee.Filter.eq('zone', 'donor')).geometry();
+  print('Host region read from ' + HOST_REGION_ASSET + ' (buffer, ecoregion, country, LMZ fixed by script 1)');
+}
 
 print('RUN_ID:', RUN_ID, '| Start date:', START_DATE, '| CRS:', EXPORT_CRS, '| Scale:', SCALE_M, 'm');
 print('NDVI season:', NDVI_SEASON, '| stat:', NDVI_COMPOSITE_STAT, '| USE_L9:', USE_L9);
@@ -975,7 +989,12 @@ function paintMask(fcs) {
 }
 
 var EXCLUSIONS = [];
-if (EXCLUDE_PROTECTED_AREAS) {
+if (EXCLUSION_ASSET !== '') {
+  // Saved by script 1: bit 1 = Activity Area + LMZ (already outside donorExportGeom), other bits
+  // = donor exclusions.
+  EXCLUSIONS.push({ name: 'host_region_exclusions', code: 0, assets: [EXCLUSION_ASSET],
+    mask: ee.Image(EXCLUSION_ASSET).select(0).unmask(0).bitwiseAnd(254).gt(0).byte() });
+} else if (EXCLUDE_PROTECTED_AREAS) {
   EXCLUSIONS.push({ name: 'protected_areas', code: 2, assets: [WDPA_ASSET],
     mask: paintMask([ee.FeatureCollection(WDPA_ASSET)
       .filterBounds(rawDonorSearchGeom)
@@ -987,6 +1006,7 @@ if (EXCLUDE_PROTECTED_AREAS) {
   gap('EXCLUDE_PROTECTED_AREAS = false: protected areas shall be excluded (§7.3.4.8).');
 }
 ['mining', 'third_party_carbon', 'non_carbon_planting', 'other'].forEach(function (cat, i) {
+  if (EXCLUSION_ASSET !== '') return;   // already in the saved exclusion raster
   var assets = DONOR_EXCLUSION_ASSETS[cat] || [];
   if (assets.length > 0) {
     EXCLUSIONS.push({ name: cat, code: 4 << i, assets: assets,
@@ -1209,7 +1229,7 @@ Export.image.toDrive({
   formatOptions: { cloudOptimized: true, noData: NODATA }
 });
 
-Export.image.toDrive({
+if (EXCLUSION_ASSET === '') Export.image.toDrive({
   image: exclusionCode,
   description: 'STARR_donor_exclusion_map_' + RUN_ID,
   folder: EXPORT_FOLDER,
@@ -1328,10 +1348,10 @@ if (tenure !== null) sourceRows.push(source('tenure', 'exact', 'to be completed'
   'Pixels without tenure information are dropped'));
 if (woodyClass !== null) sourceRows.push(WOODY_SOURCE === 'glc_chm'
   ? source('woody_class', 'exact (stratification only)',
-      (USE_OWN_LULC ? 'project' : USE_WORLDCOVER ? 'ESA' : 'Zhang et al. 2024') + ' / Meta and WRI',
+      (USE_OWN_LULC ? 'project' : USE_WORLDCOVER ? 'ESA' : 'Zhang et al. 2024') + ' / ' + (CHM_PRECOMPUTED_ASSET ? 'precomputed CHM' : CHM_SOURCES[CHM_SOURCE].label),
       (USE_OWN_LULC ? OWN_LULC_LIST.map(function (a) { return a.id; }).join(' + ') : USE_WORLDCOVER ? WORLDCOVER_ASSET : GLC_ASSET) + ' x ' + CHM_ASSET,
-      LANDCOVER_LABEL + '; CHM imagery 2009-' + CHM_LATEST_YEAR + ' (mostly 2018-2020)',
-      (USE_OWN_LULC ? 'native' : USE_WORLDCOVER ? '10 m' : '30 m') + ' and 1 m (CHM mean over 30 m)',
+      LANDCOVER_LABEL + '; CHM ' + CHM_LATEST_YEAR,
+      (USE_OWN_LULC ? 'native' : USE_WORLDCOVER ? '10 m' : '30 m') + ' and ' + CHM_SOURCES[CHM_SOURCE].native_m + ' m CHM',
       '10 x land-cover group + height class (1 < ' + CHM_BREAKS_M[0] + ' m, 2, 3 >= ' + CHM_BREAKS_M[1] +
       ' m); groups in ' + (USE_OWN_LULC ? 'OWN_LULC_GROUPS' : USE_WORLDCOVER ? 'WORLDCOVER_GROUPS, mixed = group 0 (share < ' +
       WORLDCOVER_MIXED_SHARE + ')' : 'GLC_GROUPS'),
