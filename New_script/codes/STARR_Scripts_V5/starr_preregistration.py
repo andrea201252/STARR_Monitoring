@@ -44,7 +44,7 @@ from scipy import stats
 
 METHODOLOGY_REF = "GS4GG PAA M400-20 STARR v1.0 (23/12/2026), Track 1 SEMDB (Section 7.3.4, Annex 1)"
 SPEC_FILENAME = "matching_specification.json"
-SPEC_VERSION = "starr-v1.0-track1-spec-2"
+SPEC_VERSION = "starr-v1.0-track1-spec-3"
 
 # ════════════════════════════════════════════════════════════════════════
 # DEFAULT PRE-REGISTERED SPECIFICATION
@@ -130,13 +130,13 @@ DEFAULT_SPEC = {
         "woody_structure_evidence": "external documentation required (woody-cover / canopy-height map, high-res imagery, field data)",
     },
     "pre_trend": {
-        # §7.3.4.9-10 / A1.3.5. Decided by Andrea (2026-12-28): 10 pre-start years, one
-        # 2-year NDVI composite every 2 years (GEE bands NDVI2_<last year of the pair>).
-        # The window is longer than the Table 11 5-year matching window, so its first half
-        # was never used by the matching.
-        "variable_prefix": "NDVI2_",             # "NDVI_" = annual series; "AGB_" if annual woody-biomass bands exist
-        "period_years": 2,                       # years per observation of the series
-        "min_years": 10,                         # years covered by the window (STARR minimum: 5)
+        # §7.3.4.9-10 / A1.3.5. Andrea (2026-12-29): the STARR minimum of 5 pre-start years,
+        # annual NDVI (GEE bands NDVI_<year>); 10 years of Landsat cost too much and are not
+        # required. The yearly NDVI levels and the slope stay OUT of the propensity score
+        # (only NDVI_t0 is in it), so the test is not circular by construction.
+        "variable_prefix": "NDVI_",              # "NDVI2_" = 2-year composites; "AGB_" if annual woody-biomass bands exist
+        "period_years": 1,                       # years per observation of the series
+        "min_years": 5,                          # years covered by the window (STARR minimum: 5)
         "min_valid_obs_per_unit": 4,             # valid observations (periods) per unit
         "event_study": True,                     # one difference per period vs the last pre-start period
         "stratify_report_by": "woody_class",     # diagnostic only: test repeated within each stratum

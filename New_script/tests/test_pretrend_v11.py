@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Step 03 with the spec-2 design (2026-12-28): 10 pre-start years, one 2-year NDVI
-composite every 2 years (NDVI2_YYYY), event study, slope correlogram, per-stratum report.
+Step 03 with the spec-3 design (2026-12-29): the STARR minimum of 5 pre-start years,
+annual NDVI (NDVI_YYYY), event study, slope correlogram, per-stratum report.
 Run:  python -m pytest New_script/tests -q
 """
 import importlib.util
@@ -18,8 +18,8 @@ CODES = Path(__file__).resolve().parents[1] / "codes"
 V5 = CODES / "STARR_Scripts_V5"
 sys.path.insert(0, str(V5))
 
-YEARS = [2016, 2018, 2020, 2022, 2024]        # T0 2025, pairs (2015-16) ... (2023-24)
-COLS = [f"NDVI2_{y}" for y in YEARS]
+YEARS = [2020, 2021, 2022, 2023, 2024]        # T0 2025, 5 annual composites
+COLS = [f"NDVI_{y}" for y in YEARS]
 
 
 def load(path, name):
@@ -65,9 +65,9 @@ def spec():
     return prereg.load_spec()
 
 
-def test_spec2_defaults(spec):
+def test_spec3_defaults(spec):
     pt = spec["pre_trend"]
-    assert pt["variable_prefix"] == "NDVI2_" and pt["period_years"] == 2 and pt["min_years"] == 10
+    assert pt["variable_prefix"] == "NDVI_" and pt["period_years"] == 1 and pt["min_years"] == 5
     assert "NDVI_slope_5yr" in spec["matching"]["ps_covariates_excluded"]
 
 
@@ -110,11 +110,11 @@ def test_window_shorter_than_registered_is_blocked(tmp_path, spec):
     matched["match_weight"] = 1.0
     matched["donor_idx"] = np.arange(len(matched))
     matched["proj_lon"], matched["proj_lat"] = act["lon"], act["lat"]
-    short = [c for c in COLS if int(c[-4:]) >= 2020]       # 3 periods = 6 years
+    short = [c for c in COLS if int(c[-4:]) >= 2022]       # 3 annual composites = 3 years
     out02 = tmp_path / "02_matching"
     out02.mkdir()
     (out02 / "matching_summary.json").write_text(json.dumps({"t0_year": 2025, "matching_valid": True}))
-    with pytest.raises(RuntimeError, match="covers 6 pre-activity years"):
+    with pytest.raises(RuntimeError, match="covers 3 pre-activity years"):
         s03.run_twin_test([out02], matched_df=matched.drop(columns=[c for c in COLS if c not in short]),
                           proj_df=act.drop(columns=[c for c in COLS if c not in short]),
                           meta={"t0_year": 2025}, verbose=False, spec=spec)

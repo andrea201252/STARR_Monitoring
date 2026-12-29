@@ -506,7 +506,7 @@ def run_twin_test(base_dirs=None, output_dir=None, matched_df=None,
     if not years:
         raise RuntimeError(
             f"STEP 03 blocked: no '{prefix}YYYY' column before the start date. Re-export the "
-            "covariates with Covariate_Extraction.js v11 (NDVI2_ bands over 10 years), or "
+            "covariates with Covariate_Extraction.js v11 (annual NDVI_ bands, 5 pre-start years), or "
             "pre-register a different series (spec pre_trend.variable_prefix / period_years / "
             "min_years) BEFORE examining outcomes.")
     if covered < int(cfg["min_years"]) or covered < 5:

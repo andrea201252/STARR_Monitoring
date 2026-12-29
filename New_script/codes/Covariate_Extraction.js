@@ -79,9 +79,11 @@ var START_DATE  = '';
 // Table 11 vegetation history: annual NDVI of the MATCH_YEARS years before the start.
 var MATCH_YEARS = 5;
 // Pre-trend test (Step 03, §7.3.4.9-10): PRETREND_YEARS before the start, one composite
-// every PRETREND_STEP_YEARS years (decided by Andrea on 2026-12-28: 10 years, every 2 years).
-var PRETREND_YEARS      = 10;
-var PRETREND_STEP_YEARS = 2;
+// every PRETREND_STEP_YEARS years. Andrea, 2026-12-29: back to the STARR minimum of 5 years
+// (10 years of Landsat cost too much and are not required). With 5 years and step 1 the
+// test reuses the annual NDVI_<year> bands: no extra composites are computed.
+var PRETREND_YEARS      = 5;
+var PRETREND_STEP_YEARS = 1;
 // A pixel needs at least this many valid 2-year composites (out of PRETREND_YEARS / step).
 var MIN_VALID_PERIODS   = 4;
 var SCALE_M     = 30;
@@ -616,7 +618,9 @@ if (PRETREND_YEARS % PRETREND_STEP_YEARS !== 0) {
   throw new Error('PRETREND_YEARS must be a multiple of PRETREND_STEP_YEARS.');
 }
 var trendPeriods = [];
-for (var kOld = PRETREND_YEARS; kOld >= PRETREND_STEP_YEARS; kOld -= PRETREND_STEP_YEARS) {
+// Step 1 within the annual window: the pre-trend test reads the NDVI_<year> bands themselves.
+var PRETREND_FROM_ANNUAL = PRETREND_STEP_YEARS === 1 && PRETREND_YEARS <= MATCH_YEARS;
+for (var kOld = PRETREND_YEARS; !PRETREND_FROM_ANNUAL && kOld >= PRETREND_STEP_YEARS; kOld -= PRETREND_STEP_YEARS) {
   var kNew = kOld - PRETREND_STEP_YEARS + 1;
   trendPeriods.push({ kOld: kOld, kNew: kNew, year: T0_YEAR - kNew,
                       band: 'NDVI' + PRETREND_STEP_YEARS + '_' + (T0_YEAR - kNew),
@@ -637,12 +641,13 @@ trendPeriods.forEach(function (p) {
   }
   print(p.band + ' [' + p.start + ' → ' + p.end + '):', n);
 });
-if (trendPeriods[0].start < '2013-03-18' && !USE_LEGACY_LANDSAT) {
-  gap('Landsat 8 starts on 2013-03-18: the oldest pre-trend window (' + trendPeriods[0].start +
-      ' → ' + trendPeriods[0].end + ') is incomplete. ' + PRETREND_YEARS +
-      ' pre-start years need harmonised Landsat 5/7: set USE_LEGACY_LANDSAT = true.');
+var OLDEST_NDVI_START = trendPeriods.length > 0 && trendPeriods[0].start < ndviYears[0].window.start
+  ? trendPeriods[0].start : ndviYears[0].window.start;
+if (OLDEST_NDVI_START < '2013-03-18' && !USE_LEGACY_LANDSAT) {
+  gap('Landsat 8 starts on 2013-03-18: the oldest NDVI window (from ' + OLDEST_NDVI_START +
+      ') is incomplete. Set USE_LEGACY_LANDSAT = true (harmonised Landsat 5/7).');
 }
-if (trendPeriods[0].start < LEGACY_LANDSAT_END && USE_LEGACY_LANDSAT) {
+if (OLDEST_NDVI_START < LEGACY_LANDSAT_END && USE_LEGACY_LANDSAT) {
   gap('Pre-2013 NDVI from Landsat 5/7 harmonised to OLI (Roy et al. 2016). Cross-sensor bias ' +
       'affects Activity and Reference alike, but check the event study for a break at 2013.');
 }
@@ -884,11 +889,14 @@ var ndviAnnualStack = ee.Image.cat(ndviYears.map(function (n) {
   return annualNDVI(n.k).rename(n.band).toFloat();
 }));
 
-var ndviPeriodStack = ee.Image.cat(trendPeriods.map(function (p) {
-  return periodNDVI(p.kOld, p.kNew).rename(p.band).toFloat();
-}));
-var ndviPeriodValidCount = ndviPeriodStack.reduce(ee.Reducer.count());
-var ndviPeriodEnoughData = ndviPeriodValidCount.gte(MIN_VALID_PERIODS).rename('ndvi_periods_enough');
+var ndviPeriodStack = null, ndviPeriodEnoughData = null;
+if (!PRETREND_FROM_ANNUAL) {
+  ndviPeriodStack = ee.Image.cat(trendPeriods.map(function (p) {
+    return periodNDVI(p.kOld, p.kNew).rename(p.band).toFloat();
+  }));
+  ndviPeriodEnoughData = ndviPeriodStack.reduce(ee.Reducer.count())
+    .gte(MIN_VALID_PERIODS).rename('ndvi_periods_enough');
+}
 
 var trendCollection = ee.ImageCollection(ndviYears.map(function (n) {
   return ee.Image.constant(1).rename('constant').toFloat()
@@ -911,7 +919,8 @@ var ndviAnnualEnoughData = ndviAnnualValidCount
   .gte(MIN_VALID_YEARS).rename('ndvi_enough_data');
 
 print('Annual NDVI bands:', ndviYears.map(function (n) { return n.band; }));
-print('Pre-trend NDVI bands:', trendPeriods.map(function (p) { return p.band; }));
+print('Pre-trend NDVI bands:', PRETREND_FROM_ANNUAL
+  ? ndviYears.map(function (n) { return n.band; }) : trendPeriods.map(function (p) { return p.band; }));
 
 
 // ────────────────────────────────────────────────────────────
@@ -935,7 +944,6 @@ var pixelAreaHa = ee.Image.pixelArea().divide(10000)
 var covStackCore = ndviT0
   .addBands(ndviSlope)
   .addBands(ndviAnnualStack)
-  .addBands(ndviPeriodStack)
   .addBands(elevation)
   .addBands(slopeDeg)
   .addBands(precip)
@@ -945,7 +953,7 @@ var covStackCore = ndviT0
 
   .addBands(ndviAnnualValidCount)
   .addBands(pixelAreaHa);
-[soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
+[ndviPeriodStack, soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
   if (img !== null) covStackCore = covStackCore.addBands(img);
 });
 covStackCore = covStackCore.clip(rawDonorSearchGeom).toFloat();
@@ -975,7 +983,6 @@ var hwsdSoilMask = hwsdCode.gt(0)
 var VALIDITY_CHECKS = [
   { name: 'NDVI_t0',        mask: ndviT0.mask() },
   { name: 'NDVI_years>=' + MIN_VALID_YEARS, mask: ndviAnnualEnoughData },
-  { name: 'NDVI_periods>=' + MIN_VALID_PERIODS, mask: ndviPeriodEnoughData },
   { name: 'elevation',      mask: elevation.mask() },
   { name: 'slope_deg',      mask: slopeDeg.mask() },
   { name: 'precip_mm_yr',   mask: precip.mask() },
@@ -983,6 +990,7 @@ var VALIDITY_CHECKS = [
   { name: 'TEXTURE_USDA',   mask: textureUsda.mask() },
   { name: 'ecoregion',      mask: ecoregion.mask() }
 ];
+if (ndviPeriodEnoughData !== null) VALIDITY_CHECKS.push({ name: 'NDVI_periods>=' + MIN_VALID_PERIODS, mask: ndviPeriodEnoughData });
 if (soc !== null)          VALIDITY_CHECKS.push({ name: 'SOC_g_kg',        mask: soc.mask() });
 if (tenure !== null)       VALIDITY_CHECKS.push({ name: 'tenure',          mask: tenure.mask() });
 if (woodyClass !== null)   VALIDITY_CHECKS.push({ name: 'woody_class',     mask: woodyClass.mask() });
