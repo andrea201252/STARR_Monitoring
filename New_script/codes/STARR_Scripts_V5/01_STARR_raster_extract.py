@@ -2,27 +2,23 @@
 """
 ============================================================
 GS STARR – Track 1 SEMDB  |  01_STARR_raster_extract.py
-STEP 01 — Raster Extraction + Spatial Masking from Shapefile
+STEP 01 — Raster extraction + exclusions
 ============================================================
 
-Filtering strategy:
-  GEE exports ALL pixels with valid covariates (without forest filter).
-  This script applies the precise spatial filter in Python using
-  two local shapefiles on Drive, via rasterization of the vector
-  geometry on the same TIF grid (O(n), no point-in-polygon).
+The GEE rasters hold the final donor pool (host region minus forest at T0) and the
+Activity Area, with valid covariates. No exclusion is applied in GEE.
 
-SHAPEFILE used:
-  FNF18_fullBuffer.shp
-    Polygons of the FOREST areas at T0 (2018).
-    Donor pixels INSIDE these polygons are removed (forest ≠ eligible).
-    The PA is NOT filtered by FNF by default (see FILTER_PA_FNF=False):
-    it keeps all its pixels. Set FILTER_PA_FNF=True for the old
-    behavior (removal of forest pixels at T0 from the PA as well).
+This script removes from the pixels (starr_exclusions.py):
+  donor_exclusions   land to remove from the donor pool: Leakage Monitoring Zone, protected
+                     areas, mining, other carbon projects, plantations, not eligible land...
+  pa_exclusions      land to remove from the Activity Area: pre-existing woody vegetation,
+                     roads, settlements, water, areas not planted...
+Each one is a polygon shapefile, better if already dissolved; several files are dissolved
+here into one polygon, saved in 01_extract/. The pixels of the Activity Area are always
+removed from the donor pool.
 
-  Eligible_FNF_fullBuffer.shp
-    Polygons of the areas ELIGIBLE as donor (non-forest for 10 years before T0).
-    Donor pixels OUTSIDE these polygons are removed.
-    Not applied to the PA (the PA has its own reference shapefile in GEE).
+  eligible_shapefile (optional) works the other way round: the donor keeps only the pixels
+                     INSIDE it (for example Eligible_FNF_fullBuffer).
 
 Fix compared to the previous version:
   BUG-01  _snap: fix ½ pixel offset (correct rasterio formula)
@@ -34,6 +30,7 @@ Fix compared to the previous version:
 """
 
 import os
+import sys
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -49,6 +46,9 @@ import pandas as pd
 from pyproj import Transformer
 import rasterio
 from rasterio.windows import Window
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import starr_exclusions as excl
 
 import matplotlib
 
@@ -133,55 +133,13 @@ BLOCK_HEIGHT        = 2048
 PLOT_MAX_PA_BOXES    = 80_000
 PLOT_MAX_DONOR_BOXES = 50_000
 
-# ── SHAPEFILE FILTER ─────────────────────────────────────────────────
-# The two shapefiles must be located on Drive at the indicated path.
-# Set to None to skip the corresponding filter.
-
-# FOREST areas at T0 2018 (to be excluded from donor AND from PA).
-FNF_SHAPEFILE = None
-
-# ELIGIBLE areas for the donor pool (non-forest for 10 years before T0).
-# Applied only to the donor, not to the PA.
+# ── EXCLUSIONS (starr_exclusions.py) ─────────────────────────────────
+# Polygon shapefiles of the land to REMOVE: a path, or a list of paths that are dissolved
+# together. None = no layer. They can be passed to run_extraction() (recommended).
+DONOR_EXCLUSIONS = None
+PA_EXCLUSIONS    = None
+# Optional: the donor keeps only the pixels INSIDE this layer (land eligible as donor).
 ELIGIBLE_SHAPEFILE = None
-
-# ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
-# Polygons whose pixels are REMOVED from the donor pool: the risk-based Leakage
-# Monitoring Zone (Section 10.4.7-10.4.9), protected areas, mining, third-party
-# carbon activities, non-carbon planting programmes and other distortive areas.
-# {label: path}. The GEE export can already mask them (LMZ_ASSET,
-# EXCLUDE_PROTECTED_AREAS, DONOR_EXCLUSION_ASSETS); list here the layers that are
-# only available locally. The count removed per layer is written to
-# extraction_report.json (A1.4.3: report exclusions and their effect).
-DONOR_EXCLUSION_SHAPEFILES = {
-    # "leakage_monitoring_zone": "/path/LMZ.shp",
-    # "protected_areas": "/path/WDPA_clip.shp",
-    # "mining": "/path/mining.shp",
-    # "other_carbon_projects": "/path/carbon_projects.shp",
-    # "non_carbon_plantings": "/path/plantations.shp",
-}
-
-# ── TOGGLE ELIGIBILITY DONOR ─────────────────────────────────────────
-# GS STARR does NOT expressly require the eligibility filter over the WHOLE
-# area of the donor pool. We apply it anyway for conservativeness.
-#   USE_ELIGIBILITY = True  → applies the Eligible_FNF filter to the donor
-#                             (conservative, default behavior).
-#   USE_ELIGIBILITY = False → does NOT apply the filter: the donor uses the entire
-#                             non-forest area (minimum required by GS).
-# When False, ELIGIBLE_SHAPEFILE is ignored for the donor.
-USE_ELIGIBILITY = True
-
-# ── TOGGLE FNF FILTER ON THE PA ───────────────────────────────────────
-# Whether to apply the forest/non-forest filter (FNF18) also to the PROJECT AREA,
-# removing the forest pixels at T0. DISABLED by DEFAULT: the PA is defined
-# by its own GEE geometry (already an eligible area) and must not be re-filtered.
-#   FILTER_PA_FNF = False → the PA keeps ALL its pixels (no FNF filter).
-#   FILTER_PA_FNF = True  → removes the forest pixels at T0 from the PA (v5 behavior).
-# Note: the FNF filter on the DONOR stays active regardless of this toggle.
-FILTER_PA_FNF = False
-
-# If True, uses all_touched=False (only pixels with centroid inside the polygon).
-# Recommended for precise polygons; set True for coarse polygons.
-SHP_ALL_TOUCHED = False
 
 # ── SELECTIVE PA EXTRACTION ───────────────────────────────────────────
 PA_EDGE_EXCLUSION_ENABLED  = True
@@ -485,241 +443,78 @@ def save_df(df, path):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# SPATIAL MASKING FROM SHAPEFILE
-# (rasterization on TIF grid, O(n) on the pixel dimension)
+# EXCLUSIONS: DISSOLVED POLYGON → PIXELS
 # ══════════════════════════════════════════════════════════════════════
 
-def _load_and_reproject_shp(shp_path, target_crs_str):
-    """
-    Loads a shapefile and reprojects it to the raster's CRS.
-    Returns a list of valid shapely geometries.
-    """
+def _polygons_only(geom):
+    """Polygon parts of a geometry (points and lines left by overlays have no area)."""
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom]
+    if hasattr(geom, "geoms"):
+        return [p for g in geom.geoms for p in _polygons_only(g)]
+    return []
+
+
+def dissolve_layers(paths, crs, label, out_shp=None):
+    """One polygon from one or more shapefiles, in the CRS of the rasters.
+    Returns (geometry, info). Any problem with a file stops the run."""
     try:
         import geopandas as gpd
-    except ImportError:
-        raise ImportError("geopandas required for the shapefile filter. "
-                          "Install with: pip install geopandas")
-
-    p = Path(shp_path)
-    if not p.exists():
-        raise FileNotFoundError(
-            f"Shapefile not found: {p}\n"
-            "Check the path in FNF_SHAPEFILE / ELIGIBLE_SHAPEFILE."
-        )
-
-    t0 = time.time()
-    gdf = gpd.read_file(str(p))
-    print(f"    Loaded {p.name}: {len(gdf)} polygons | CRS: {gdf.crs}")
-
-    if gdf.crs is None:
-        raise ValueError(f"Shapefile {p.name} has no defined CRS.")
-
-    if str(gdf.crs).upper().replace(" ","") != target_crs_str.upper().replace(" ",""):
-        gdf = gdf.to_crs(target_crs_str)
-        print(f"    Reprojected to {target_crs_str} ({time.time()-t0:.2f}s)")
-    else:
-        print(f"    CRS already correct ({time.time()-t0:.2f}s)")
-
-    geoms = [(g, 1) for g in gdf.geometry if g is not None and not g.is_empty]
-    print(f"    Valid geometries: {len(geoms)}")
-    return geoms
-
-
-def rasterize_shp_to_tif_grid(shp_path, ref_tif_path, target_crs_str,
-                                all_touched=False,
-                                clip_window=None, clip_transform=None):
-    """
-    Rasterizes a shapefile on the exact grid of the reference TIF.
-
-    If clip_window is provided, rasterizes on the clipped window (same
-    dimensions as the donor_df already read with clip I/O): the resulting mask is
-    directly indexable via clip_transform.
-
-    Approach:
-      - reads transform, height, width from the TIF (without loading the data)
-      - rasterizes the shapefile geometries → uint8 array
-      - 1 = pixel inside a polygon, 0 = outside
-
-    Advantages vs point-in-polygon:
-      - O(n_raster_pixels) instead of O(n_points × n_polygons)
-      - No copy of the coordinate arrays in RAM
-      - Direct indexing mask[x_utm, y_utm] via transform
-    """
-    from rasterio.features import rasterize as rio_rasterize
-
-    geoms = _load_and_reproject_shp(shp_path, target_crs_str)
-
-    with rasterio.open(ref_tif_path) as src:
-        base_transform = src.transform
-        if clip_window is not None:
-            import rasterio.windows as _rw
-            transform = clip_transform or _rw.transform(clip_window, base_transform)
-            height    = max(1, int(np.round(clip_window.height)))
-            width     = max(1, int(np.round(clip_window.width)))
-        else:
-            transform = base_transform
-            height    = src.height
-            width     = src.width
-
-    if not geoms:
-        print(f"    WARN: no valid geometry in {Path(shp_path).name}. "
-              "Mask set to 0 (no pixel included).")
-        return np.zeros((height, width), dtype=np.uint8), transform
-
-    t0 = time.time()
-    mask = rio_rasterize(
-        geoms,
-        out_shape=(height, width),
-        transform=transform,
-        fill=0,
-        dtype=np.uint8,
-        all_touched=all_touched,
-    )
-    n_inside = int(mask.sum())
-    print(f"    Rasterized {Path(shp_path).name}: "
-          f"{n_inside:,} px inside polygons "
-          f"({n_inside / (height*width) * 100:.1f}% of the grid) "
-          f"— {time.time()-t0:.2f}s")
-    return mask, transform
+        from shapely import make_valid
+        from shapely.ops import unary_union
+    except ImportError as exc:
+        raise ImportError("geopandas is required for the exclusion layers: pip install geopandas") from exc
+    paths = [paths] if isinstance(paths, (str, Path)) else list(paths)
+    parts = []
+    for p in paths:
+        p = Path(p)
+        if not p.exists():
+            raise FileNotFoundError(f"{label}: file not found: {p}")
+        gdf = gpd.read_file(str(p))
+        if gdf.crs is None:
+            raise ValueError(f"{label}: {p.name} has no CRS (.prj file missing).")
+        polys = [q for g in gdf.to_crs(crs).geometry if g is not None for q in _polygons_only(make_valid(g))]
+        if not polys:
+            raise ValueError(f"{label}: {p.name} holds no polygon.")
+        print(f"    {label}: {p.name}, {len(gdf)} features")
+        parts.extend(polys)
+    dissolved = gpd.GeoSeries(_polygons_only(unary_union(parts)), crs=crs)
+    from shapely.geometry import MultiPolygon
+    geom = MultiPolygon(list(dissolved))
+    info = {"files": [str(p) for p in paths], "dissolved_area_ha": geom.area / 10_000.0}
+    if out_shp is not None:
+        gpd.GeoDataFrame({"layer": [label[:80]], "n_files": [len(paths)], "area_ha": [info["dissolved_area_ha"]]},
+                         geometry=[geom], crs=crs).to_file(str(out_shp))
+        info["dissolved_file"] = str(out_shp)
+    return geom, info
 
 
-def filter_df_by_mask(df, mask, ref_transform, inside=True, label=""):
-    """
-    Filters the DataFrame rows based on the rasterized mask.
-
-    Uses x_utm/y_utm to find (row, col) in the mask via the transform,
-    then indexes mask[row, col]. No point-in-polygon.
-
-    inside=True  → keeps pixels with mask==1 (inside the polygons)
-    inside=False → keeps pixels with mask==0 (outside the polygons)
-    """
-    xs = df["x_utm"].values.astype(np.float64)
-    ys = df["y_utm"].values.astype(np.float64)
-
-    # (x_utm, y_utm) → (col, row) in the TIF grid
-    # transform.c = origin_x (top-left corner)
-    # transform.f = origin_y (top-left corner, positive value for north-up)
-    # transform.a = pixel_width (positive)
-    # transform.e = pixel_height (negative for north-up)
-    mask_cols = np.floor((xs - ref_transform.c) / ref_transform.a).astype(np.int64)
-    mask_rows = np.floor((ref_transform.f - ys) / abs(ref_transform.e)).astype(np.int64)
-
-    # Clamp within the grid limits
-    h, w      = mask.shape
-    in_grid   = ((mask_rows >= 0) & (mask_rows < h) &
-                 (mask_cols >= 0) & (mask_cols < w))
-
-    pixel_vals = np.zeros(len(df), dtype=np.uint8)
-    pixel_vals[in_grid] = mask[mask_rows[in_grid], mask_cols[in_grid]]
-
-    # Pixels outside the grid → considered outside the polygon (val=0)
-    keep       = (pixel_vals == 1) if inside else (pixel_vals == 0)
-    n_kept     = int(keep.sum())
-    n_removed  = int(len(df) - n_kept)
-    msg        = "inside" if inside else "outside"
-
-    print(f"    {label}: {n_removed:,} px removed ({msg} shapefile) "
-          f"| {n_kept:,} kept "
-          f"| {int(in_grid.sum() - n_kept) if inside else 0:,} off-grid treated as excluded")
-
-    del xs, ys, mask_cols, mask_rows, in_grid, pixel_vals
-    return df.loc[keep].reset_index(drop=True), n_kept, n_removed
+def _burn(geom):
+    """Pixels whose centre is inside geom, on the grid asked by starr_exclusions."""
+    from rasterio.features import rasterize
+    from rasterio.transform import from_origin
+    return lambda x0, y1, px, ny, nx: rasterize(
+        [(geom, 1)], out_shape=(ny, nx), transform=from_origin(x0, y1, px, px), fill=0, dtype=np.uint8)
 
 
-def apply_shapefile_filters(df, label, proj_or_donor,
-                             ref_tif_path, crs_utm,
-                             audit_dict=None,
-                             clip_window=None, clip_transform=None,
-                             fnf_shapefile=None,
-                             eligible_shapefile=None,
-                             use_eligibility=None):
-    """
-    Applies the two shapefile filters to a DataFrame of raster pixels.
+def exclude_layers(df, paths, crs, pixel_size, group, out_shp=None):
+    """Remove from df the pixels inside the dissolved exclusion layers."""
+    geom, info = dissolve_layers(paths, crs, group, out_shp)
+    df, audit = excl.remove_inside(df, excl.pixels_inside(df, pixel_size, _burn(geom)), group, pixel_size)
+    return df, {**info, **audit}
 
-    For DONOR (proj_or_donor='donor'):
-      1. Eligible_FNF_fullBuffer.shp: keep pixels INSIDE (eligible areas)
-      2. FNF18_fullBuffer.shp:        remove pixels INSIDE (forest at T0)
 
-    For PA (proj_or_donor='project'):
-      1. FNF18_fullBuffer.shp:        remove pixels INSIDE (forest at T0)
-      (Eligible_FNF not applied to the PA: the PA has its own GEE geometry)
-
-    clip_window / clip_transform: if provided, the rasterization happens on the
-    clipped window (same extent as the donor already read with clip I/O).
-    Both filters can be disabled by setting the paths to None.
-
-    fnf_shapefile / eligible_shapefile: explicit paths (override the globals).
-    use_eligibility: if False disables the Eligible filter on the donor
-        (the donor uses the entire non-forest area). None = uses the global
-        USE_ELIGIBILITY.
-    """
-    # Fallback to the module globals only if not provided as a parameter
-    _use_elig = USE_ELIGIBILITY if use_eligibility is None else use_eligibility
-    _fnf  = fnf_shapefile      if fnf_shapefile      is not None else FNF_SHAPEFILE
-    _elig = ((eligible_shapefile if eligible_shapefile is not None else ELIGIBLE_SHAPEFILE)
-             if _use_elig else None)
-
-    n_start = len(df)
-    ad      = audit_dict or {}
-
-    print(f"\n    Shapefile filters for {label} ({n_start:,} px input):")
-
-    # ── ELIGIBLE filter (donor only) ──────────────────────────────────
-    if proj_or_donor == "donor" and _elig is not None:
-        print(f"    [A] Eligible_FNF: keep only pixels INSIDE (eligible non-forest)")
-        try:
-            elig_mask, elig_tr = rasterize_shp_to_tif_grid(
-                _elig, ref_tif_path, crs_utm, SHP_ALL_TOUCHED,
-                clip_window=clip_window, clip_transform=clip_transform)
-            df, n_kept, n_rem = filter_df_by_mask(
-                df, elig_mask, elig_tr, inside=True,
-                label="  Eligible_FNF (inside=keep)")
-            del elig_mask
-            _purge(label=f"after Eligible donor filter ({n_rem:,} removed)")
-            ad["eligible_shp_removed_n"] = int(n_rem)
-            ad["eligible_shp_kept_n"]    = int(n_kept)
-        except Exception as e:
-            print(f"    WARN Eligible filter: {e}")
-            ad["eligible_shp_error"] = str(e)
-    else:
-        ad["eligible_shp_applied"] = False
-        if proj_or_donor == "donor" and not _use_elig:
-            ad["eligible_disabled_by_toggle"] = True
-            print(f"    [A] Eligible_FNF DISABLED (USE_ELIGIBILITY=False): "
-                  f"donor = entire non-forest area")
-
-    # ── FNF18 filter (donor + PA) ─────────────────────────────────────
-    if _fnf is not None:
-        print(f"    [B] FNF18: remove pixels INSIDE (forest at T0)")
-        try:
-            fnf_mask, fnf_tr = rasterize_shp_to_tif_grid(
-                _fnf, ref_tif_path, crs_utm, SHP_ALL_TOUCHED,
-                clip_window=clip_window, clip_transform=clip_transform)
-            df, n_kept, n_rem = filter_df_by_mask(
-                df, fnf_mask, fnf_tr, inside=True,
-                label="  FNF18 (inside=remove)")
-            del fnf_mask
-            _purge(label=f"after FNF filter {label} ({n_rem:,} removed)")
-            ad["fnf18_shp_removed_n"] = int(n_rem)
-            ad["fnf18_shp_kept_n"]    = int(n_kept)
-        except Exception as e:
-            print(f"    WARN FNF18 filter: {e}")
-            ad["fnf18_shp_error"] = str(e)
-    else:
-        ad["fnf18_shp_applied"] = False
-
-    n_end = len(df)
-    print(f"    {label}: {n_start:,} → {n_end:,} px "
-          f"({n_start-n_end:,} removed by shapefile filters)")
-    if n_end == 0:
-        raise RuntimeError(
-            f"The shapefile filters removed ALL {label} pixels.\n"
-            "Check:\n"
-            "  1. The FNF_SHAPEFILE and ELIGIBLE_SHAPEFILE paths are correct.\n"
-            "  2. The shapefiles cover the study area.\n"
-            "  3. The shapefiles' CRS can be reprojected to the raster's."
-        )
-    return df
+def keep_eligible(df, path, crs, pixel_size):
+    """Keep only the donor pixels inside the eligible land."""
+    geom, info = dissolve_layers(path, crs, "Eligible land")
+    inside = excl.pixels_inside(df, pixel_size, _burn(geom))
+    print(f"    Eligible land: {int(inside.sum()):,} of {len(df):,} donor pixels kept")
+    if not inside.any():
+        raise RuntimeError("No donor pixel is inside the eligible land: check the layer.")
+    out = df.loc[inside].reset_index(drop=True)
+    return out, {**info, "pixels_before": len(df), "pixels_after": len(out)}
 
 
 # ── PLOT ──────────────────────────────────────────────────────────────
@@ -814,7 +609,7 @@ def plot_aligned_pixel_grids(proj_df, donor_df, meta, out_dir=None):
                s=2, alpha=0.70, color="tomato",
                label=f"PA ({len(proj_df):,})")
     ax.set(xlabel="Longitude", ylabel="Latitude",
-           title="A — WGS84 overview\n(after shapefile filters)")
+           title="A — WGS84 overview\n(after the exclusions)")
     ax.legend(fontsize=7, markerscale=4); ax.grid(alpha=0.3)
     ax.set_aspect("equal", adjustable="datalim")
 
@@ -864,7 +659,7 @@ def plot_aligned_pixel_grids(proj_df, donor_df, meta, out_dir=None):
 
     plt.suptitle(
         f"GS STARR — Pixel grids {pix:.0f}m | {crs_utm} | {meta.get('run_id','')}\n"
-        "Shapefile filters applied: FNF18 (excludes forest) + Eligible_FNF (eligible donors)",
+        "After the exclusions (dissolved shapefiles)",
         fontsize=9)
     plt.tight_layout()
     fig1.canvas.draw()
@@ -899,8 +694,8 @@ def plot_aligned_pixel_grids(proj_df, donor_df, meta, out_dir=None):
              f"Donor total: {len(donor_df):,} px\n"
              f"CRS        : {crs_utm}\n"
              f"Pixel size : {pix:.0f} m\n"
-             f"FNF filter : {'ON' if FNF_SHAPEFILE else 'OFF'}\n"
-             f"Eligible   : {'ON' if (USE_ELIGIBILITY and ELIGIBLE_SHAPEFILE) else 'OFF'}",
+             f"Exclusions : donor {'yes' if meta.get('donor_exclusions_applied') else 'NO'}, "
+             f"PA {'yes' if meta.get('pa_exclusions_applied') else 'no'}",
              transform=ax2.transAxes, fontsize=9, va="top",
              bbox=dict(boxstyle="round", facecolor="wheat", alpha=0.85))
     plt.tight_layout()
@@ -974,12 +769,19 @@ def plot_ndvi_valid_years(proj_df, donor_df, out_dir=None):
 
 # ── MAIN ─────────────────────────────────────────────────────────────
 
+def _drop_activity_pixels(donor_df, pa_all, pixel_size):
+    inside = excl.activity_pixels_in_donor(donor_df, pa_all)
+    n = int(inside.sum())
+    print(f"    Activity Area pixels removed from the donor pool: {n:,}")
+    return donor_df.loc[~inside].reset_index(drop=True), {"pixels_removed": n}
+
+
 def run_extraction(base_dirs=None, output_dir=None, verbose=True,
                    donor_extent_km="full",
                    run_id_base=None,
-                   fnf_shapefile=None,
-                   eligible_shapefile=None,
-                   use_eligibility=None):
+                   donor_exclusions=None,
+                   pa_exclusions=None,
+                   eligible_shapefile=None):
     """
     Returns (proj_df, donor_df, meta, out_dir).
 
@@ -992,24 +794,23 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         The clip happens BEFORE any read into RAM: no pixel
         beyond the buffer is ever loaded.
 
+    donor_exclusions, pa_exclusions : path | list of paths | None
+        Polygon shapefiles of the land to REMOVE from the donor pool / the Activity Area.
+        Several files are dissolved into one polygon.
+    eligible_shapefile : path | None
+        Optional: the donor keeps only the pixels inside it.
+
     Pipeline:
-      1. Load project + donor TIF from Drive (block by block, avoids OOM)
-      2. Apply edge exclusion and spatial sample to the PA
-      3. [NEW] Compute donor clip window = bbox(PA) + buffer(donor_extent_km)
-      4. Load donor TIF ONLY in the clipped window
-      5. Apply shapefile filters FNF18 + Eligible_FNF (on clipped grid)
-      6. Save parquet + JSON report (in directory isolated per extent)
-      7. Plot UTM pixel grids
+      1. Load the project TIF, remove edge pixels and the Activity Area exclusions
+      2. Load the donor TIF in the window bbox(PA) + buffer(donor_extent_km)
+      3. Remove the Activity Area pixels and the donor exclusions from the donor pool
+      4. Save parquet + JSON report, plot the pixel grids
     """
     # ── Parameter resolution (parameter > module global) ────────────
     _run_id_base     = run_id_base     if run_id_base     is not None else RUN_ID_BASE
-    _fnf_shapefile   = fnf_shapefile   if fnf_shapefile   is not None else FNF_SHAPEFILE
-    # Toggle eligibility: if False the donor uses the entire non-forest area
-    # (GS does not require eligibility over the whole donor pool). If disabled,
-    # _eligible_shp = None → the Eligible filter is not applied to the donor.
-    _use_eligibility = USE_ELIGIBILITY if use_eligibility is None else use_eligibility
-    _eligible_shp    = ((eligible_shapefile if eligible_shapefile is not None else ELIGIBLE_SHAPEFILE)
-                        if _use_eligibility else None)
+    _donor_excl = donor_exclusions if donor_exclusions else DONOR_EXCLUSIONS
+    _pa_excl    = pa_exclusions if pa_exclusions else PA_EXCLUSIONS
+    _eligible   = eligible_shapefile if eligible_shapefile else ELIGIBLE_SHAPEFILE
 
     # ── TIF pattern: if RUN_ID_BASE is empty use a pure wildcard ─────────
     # _id_frag without trailing "_": "covariates_project_{id}*.tif" matches
@@ -1045,13 +846,14 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         print(f"\n{'='*65}")
         print(f"STEP 01 | {effective_run_id}")
         print(f"Donor extent       : {extent_label}")
-        print(f"FNF shapefile      : {Path(_fnf_shapefile).name if _fnf_shapefile else 'OFF'}")
-        print(f"Donor eligibility  : {'ON (conservative)' if _use_eligibility else 'OFF (entire non-forest area, GS minimum)'}")
-        print(f"Eligible shapefile : {Path(_eligible_shp).name if _eligible_shp else 'OFF'}")
+        _n = lambda v: "none" if not v else (Path(v).name if isinstance(v, (str, Path)) else f"{len(v)} files")
+        print(f"Donor exclusions   : {_n(_donor_excl)}")
+        print(f"PA exclusions      : {_n(_pa_excl)}")
+        print(f"Eligible land      : {_n(_eligible)}")
         print(f"Output: {out_dir}")
         print(f"{'='*65}")
 
-    shp_audit = {}
+    excl_audit = {"warnings": []}
 
     print("\n[1] Searching tiles...")
     proj_tiles  = find_tif_tiles(base_dirs, _proj_pattern, "Project")
@@ -1064,32 +866,20 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
      t0_year, cont_covs, crs_src, pixel_size, proj_transform) = \
         load_raster_to_dataframe(proj_tiles, "Project")
 
-    print("\n[2b] PA filters (edge + sample)...")
-    n_pa_raw = len(proj_df)
+    # Every Activity Area pixel, before any filter: none of them can be a donor.
+    pa_all = proj_df[["lon", "lat"]].copy()
+
+    print("\n[2b] PA exclusions, edge and sample...")
+    n_pa_read = len(proj_df)
+    if _pa_excl:
+        proj_df, excl_audit["activity_area"] = exclude_layers(
+            proj_df, _pa_excl, crs_src, pixel_size, "Activity Area exclusions",
+            out_dir / "pa_exclusions_dissolved.shp")
+        excl_audit["warnings"] += excl_audit["activity_area"]["warnings"]
+    n_pa_raw = len(proj_df)            # net of the exclusions, before edge and sample
     proj_df, n_edge = exclude_edge_pixels(proj_df, pixel_size)
     proj_df, sampled = spatially_stratified_sample(proj_df)
     _purge(label=f"PA edge/sample filters ({n_pa_raw:,}->{len(proj_df):,})")
-
-    # ── PA SHAPEFILE FILTER (FNF18 only) — DISABLED by default ─────
-    # See FILTER_PA_FNF in config: the PA must not be re-filtered for forest/non-forest
-    # (it is already defined by its eligible GEE geometry).
-    if not FILTER_PA_FNF:
-        print("\n[2c] PA FNF filter DISABLED (FILTER_PA_FNF=False): "
-              f"PA keeps all {len(proj_df):,} pixels (no forest removal).")
-    elif proj_tiles and (_fnf_shapefile is not None):
-        print("\n[2c] PA shapefile filter (FNF18 — removes forest pixels at T0)...")
-        n_before = len(proj_df)
-        proj_df  = apply_shapefile_filters(
-            proj_df, "PA", "project",
-            ref_tif_path=str(proj_tiles[0]),
-            crs_utm=crs_src,
-            audit_dict=shp_audit.setdefault("project", {}),
-            clip_window=None,   # PA: always full (no clip)
-            clip_transform=None,
-            fnf_shapefile=_fnf_shapefile,
-            eligible_shapefile=None,  # FNF only for PA
-        )
-        _purge(label=f"FNF PA filter ({n_before:,}->{len(proj_df):,})")
 
     # ── DONOR CLIP WINDOW ───────────────────────────────────────────
     # Computed AFTER proj_df (real PA bbox) and BEFORE loading the donor.
@@ -1109,38 +899,20 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         clip_transform=donor_clip_tr,
     )
 
-    # ── DONOR SHAPEFILE FILTER (Eligible_FNF + FNF18) ─────────────────
-    if donor_tiles and (_fnf_shapefile is not None or _eligible_shp is not None):
-        print("\n[3b] DONOR shapefile filter (Eligible_FNF + FNF18)...")
-        n_before = len(donor_df)
-        donor_df = apply_shapefile_filters(
-            donor_df, "DONOR", "donor",
-            ref_tif_path=str(donor_tiles[0]),
-            crs_utm=crs_src,
-            audit_dict=shp_audit.setdefault("donor", {}),
-            clip_window=donor_clip_win,
-            clip_transform=donor_clip_tr,
-            fnf_shapefile=_fnf_shapefile,
-            eligible_shapefile=_eligible_shp,
-            use_eligibility=_use_eligibility,
-        )
-        _purge(label=f"SHP donor filter ({n_before:,}->{len(donor_df):,})")
-
-    # ── DONOR EXCLUSIONS (LMZ, protected areas, mining, other carbon projects) ──
-    excl_audit = shp_audit.setdefault("donor_exclusions", {})
-    for _lbl, _shp in (DONOR_EXCLUSION_SHAPEFILES or {}).items():
-        if not _shp:
-            continue
-        print(f"\n[3c] DONOR exclusion '{_lbl}': remove pixels INSIDE {Path(_shp).name}")
-        _mask, _tr = rasterize_shp_to_tif_grid(
-            _shp, str(donor_tiles[0]), crs_src, SHP_ALL_TOUCHED,
-            clip_window=donor_clip_win, clip_transform=donor_clip_tr)
-        donor_df, _kept, _rem = filter_df_by_mask(
-            donor_df, _mask, _tr, inside=False, label=f"  {_lbl} (inside=remove)")
-        del _mask
-        excl_audit[_lbl] = {"path": str(_shp), "removed_n": int(_rem), "kept_n": int(_kept)}
-        if len(donor_df) == 0:
-            raise RuntimeError(f"Donor exclusion '{_lbl}' removed all donor pixels.")
+    # ── DONOR EXCLUSIONS ──────────────────────────────────────────────
+    print("\n[3b] Donor exclusions...")
+    donor_df, excl_audit["activity_area_in_donor"] = _drop_activity_pixels(donor_df, pa_all, pixel_size)
+    if _donor_excl:
+        donor_df, excl_audit["donor"] = exclude_layers(
+            donor_df, _donor_excl, crs_src, pixel_size, "Donor exclusions",
+            out_dir / "donor_exclusions_dissolved.shp")
+        excl_audit["warnings"] += excl_audit["donor"]["warnings"]
+    else:
+        excl_audit["warnings"].append(excl.missing_donor_exclusions_warning())
+        print(f"    WARNING — {excl_audit['warnings'][-1]}")
+    if _eligible:
+        donor_df, excl_audit["eligible"] = keep_eligible(donor_df, _eligible, crs_src, pixel_size)
+    _purge(label="after the donor exclusions")
 
     # ── METADATA ──────────────────────────────────────────────────────
     tr_dict = None
@@ -1164,6 +936,9 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         "crs_src":               crs_src,
         "pixel_size_m":          pixel_size,
         "raster_transform":      tr_dict,
+        "donor_exclusions_applied": bool(_donor_excl),
+        "pa_exclusions_applied":    bool(_pa_excl),
+        "activity_area_net_ha":     n_pa_raw * pixel_size ** 2 / 10_000.0,
     }
 
     print("\n[4] Saving...")
@@ -1228,19 +1003,8 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
                 "sample mean may differ from the true mean: document in the PDD."
             ) if sampled else "PA not subsampled: no sampling bias.",
         },
-        "shapefile_filter_audit": shp_audit,
-        "shapefile_paths": {
-            "fnf18":          _fnf_shapefile,
-            "eligible_fnf":   _eligible_shp,
-            "all_touched":    SHP_ALL_TOUCHED,
-        },
-        "use_eligibility":    bool(_use_eligibility),
-        "eligibility_note": (
-            "Eligible_FNF filter applied to donor (conservative)."
-            if _use_eligibility else
-            "Eligible_FNF filter NOT applied: donor uses the whole non-forest "
-            "area (GS does not require eligibility over the entire donor pool)."
-        ),
+        "exclusions": excl_audit,
+        "activity_area_pixels_read": int(n_pa_read),
         "donor_clip": {
             "extent_km":      donor_extent_km,
             "extent_label":   extent_label,
@@ -1273,8 +1037,10 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         print(f"  NDVI years (auto): {year_list}")
         print(f"  Covariates (auto): {cont_covs}")
         print(f"  CRS              : {crs_src} | pixel {pixel_size:.0f} m")
-        print(f"  FNF filter       : {'ON: ' + Path(_fnf_shapefile).name if _fnf_shapefile else 'OFF'}")
-        print(f"  Eligible filter  : {'ON: ' + Path(_eligible_shp).name if _eligible_shp else 'OFF'}")
+        print(f"  Donor exclusions : {'applied' if _donor_excl else 'NONE'}")
+        print(f"  PA exclusions    : {'applied' if _pa_excl else 'none'}")
+        print(f"  Net Activity Area: {meta['activity_area_net_ha']:,.1f} ha (pixels with valid covariates, "
+              "after the exclusions): compare with PROJECT_AREA_HA")
         print(f"  Output           : {out_dir}")
         print(f"{'='*65}")
 

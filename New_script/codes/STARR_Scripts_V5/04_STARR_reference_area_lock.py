@@ -603,7 +603,7 @@ def _load_exclusion_audit(base_dirs):
         p = Path(b).parent / "01_extract" / "extraction_report.json"
         if p.exists():
             with open(p, encoding="utf-8") as fh:
-                return (json.load(fh).get("shapefile_filter_audit") or {}).get("donor_exclusions") or {}
+                return json.load(fh).get("exclusions") or {}
     return {}
 
 
@@ -652,9 +652,10 @@ def build_and_write_boundary(passed_df, base_dirs, out_dir, meta, donor_df=None,
     audit = _load_exclusion_audit(base_dirs)
     info["step01_donor_exclusions"] = audit
     info["leakage_monitoring_zone"] = (
-        "excluded from the donor pool in Step 01" if "leakage_monitoring_zone" in audit else
-        "no LMZ layer in Step 01: confirm that LMZ_ASSET was set in the GEE export")
-    if "leakage_monitoring_zone" not in audit:
+        "donor exclusion layer applied in Step 01: confirm in the PDD that it holds the Leakage Monitoring Zone"
+        if audit.get("donor") else
+        "no donor exclusion layer in Step 01: the Leakage Monitoring Zone is still in the donor pool (A1.2.2)")
+    if not audit.get("donor"):
         print(f"    WARNING — {info['leakage_monitoring_zone']}")
 
     zones = _zone_polygons(res, crs)

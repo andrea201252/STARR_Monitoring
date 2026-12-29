@@ -1,86 +1,68 @@
 // ============================================================
 // GOLD STANDARD STARR – Track 1 SEMDB
-// GEE SCRIPT 0 — PROJECT SETTINGS (the only file edited by hand for a new project)
+// GEE SCRIPT 0 — SETTINGS (the only file to edit for a new project)
 //
-// Loaded with require() by:
-//   STARR_GEE_01_HostRegion.js   (host region + exclusions -> assets, run once)
-//   Covariate_Extraction.js      (covariates clipped to those assets)
-// Keep this file in the same Code Editor repository; both scripts point to it with
-// SETTINGS_PATH, e.g. 'users/UI_Applicability/Tools:GoldStandard_STARR/00_Settings'.
-// Any key left out here takes the default written in the calling script.
-// Methodological constants (pre-trend years, NDVI season, cloud filter, CHM breaks...) are
-// NOT here: they belong to the pre-registered specification, not to the project.
+// Order:  00 Settings → 01 Host region → 02 Covariates → Colab notebook or ArcGIS tool
+//   01  STARR_GEE_01_HostRegion.js   final donor pool = host region minus forest at T0
+//   02  Covariate_Extraction.js      covariates on that donor pool and on the Activity Area
+// Exclusions (leakage zone, protected areas, mining, other projects...) are NOT set here:
+// they are applied in the notebook / ArcGIS tool as one dissolved shapefile for the donor and
+// one for the Activity Area.
+//
+// Save this file in the Code Editor and write its path in SETTINGS_PATH of scripts 01 and 02,
+// e.g. 'users/<owner>/<repo>:STARR/00_Settings'.
 // ============================================================
 
+// ── 1. PROJECT ──
 var PROJECT_NAME = 'Idiofa_Lobi';
-var T0_YEAR      = 2018;
-var RUN_ID       = 'Idiofa_Lobi_2018_STARRv1_v11';
-var ASSET_FOLDER = 'projects/giscentral-gee/assets/Idiofa_lobi';
+var RUN_ID       = 'Idiofa_Lobi_2018_STARRv1_v12';    // in every asset and file name: no spaces
+var T0_YEAR      = 2018;                              // year of the activity start
+var START_DATE   = '';                                // 'YYYY-MM-DD' in T0_YEAR; '' = 1 January
 
+// ── 2. ASSETS ──
+var ASSET_FOLDER  = 'projects/giscentral-gee/assets/Idiofa_lobi';   // the scripts save here
+var PROJECT_ASSET = ASSET_FOLDER + '/Final_PA_NoPlant_ForGEE';      // Activity Area (polygons)
+// Forest / non-forest or land-cover map at T0 (image, first band). VALUE 1 IS ALWAYS FOREST.
+// One id, or a list of ids mosaicked in order (the first one wins where they overlap).
+var LULC_T0_ASSET = '';
+var LULC_T0_YEAR  = null;                             // year of that map, e.g. 2018
+// 'fnf'  = forest / non-forest only. The woody stratum of script 02 then uses a global map.
+// 'lulc' = several land-cover classes. The same map also gives the woody stratum (§7.3.4.6):
+//          write its legend in LULC_GROUPS; classes left out (water, built-up) are dropped.
+var LULC_T0_TYPE  = 'lulc';
+var LULC_GROUPS   = [
+  { group: 3, codes: [1] },   // forest (always 1)
+  { group: 4, codes: [2] },   // shrubland
+  { group: 1, codes: [3] },   // cropland
+  { group: 5, codes: [4] },   // grassland
+  { group: 8, codes: [6] }    // bare soil
+];
+// Tenure (Table 11): a layer, or ONE documented regime for the whole host region.
+var TENURE_ASSET            = '';
+var TENURE_DECLARED_UNIFORM = '';                     // e.g. 'Communal (customary)'
+
+// ── 3. HOST REGION ──
+var ECOREGION_NAMES = ['Southern Congolian forest-savanna'];        // RESOLVE 2017, ECO_NAME
+var COUNTRY_NAME    = 'Democratic Republic of the Congo';           // FAO GAUL 2015, ADM0_NAME
+var HOST_BUFFER_KM  = 100;                                          // around the Activity Area
+
+// ── 4. EXPORT ──
+var EXPORT_FOLDER = 'Idiofa_Lobi_v12';                // Google Drive folder
+var EXPORT_CRS    = 'EPSG:32734';                     // UTM zone of the project
+var SCALE_M       = 30;
+
+
+// ────────────────────────────────────────────────────────────
+// Nothing to edit below
+// ────────────────────────────────────────────────────────────
 exports.settings = {
-  PROJECT_NAME: PROJECT_NAME,
-
-  // ── Project and dates ──
-  PROJECT_ASSET: ASSET_FOLDER + '/Final_PA_NoPlant_ForGEE',
-  T0_YEAR:       T0_YEAR,
-  START_DATE:    '',                     // 'YYYY-MM-DD' in T0_YEAR; '' = 1 January (flagged)
-  RUN_ID:        RUN_ID,
-
-  // ── Host region (§7.3.4.4) ──
-  ECOREGION_NAMES: ['Southern Congolian forest-savanna'],     // RESOLVE 2017 ECO_NAME
-  COUNTRY_NAME:    'Democratic Republic of the Congo',        // FAO GAUL 2015 ADM0_NAME
-  CLIP_TO_COUNTRY: true,
-  HOST_BUFFER_KM:  100,                  // script 1 (fixed buffer)
-  MAX_DISTANCE_FROM_PROJECT_KM: 100,     // script 2 when it builds the region itself
-
-  // ── Outputs ──
-  ASSET_FOLDER:  ASSET_FOLDER,
-  EXPORT_FOLDER: 'Idiofa_Lobi_v11',      // Google Drive folder
-  EXPORT_CRS:    'EPSG:32734',           // UTM 34S (Idiofa); Muraca 'EPSG:32736'
-  SCALE_M:       30,
-  // Written by script 1, read by script 2 (derived: nothing to copy by hand).
+  PROJECT_NAME: PROJECT_NAME, RUN_ID: RUN_ID, T0_YEAR: T0_YEAR, START_DATE: START_DATE,
+  ASSET_FOLDER: ASSET_FOLDER, PROJECT_ASSET: PROJECT_ASSET,
+  LULC_T0_ASSET: LULC_T0_ASSET, LULC_T0_YEAR: LULC_T0_YEAR, LULC_T0_TYPE: LULC_T0_TYPE,
+  LULC_GROUPS: LULC_GROUPS, TENURE_ASSET: TENURE_ASSET, TENURE_DECLARED_UNIFORM: TENURE_DECLARED_UNIFORM,
+  ECOREGION_NAMES: ECOREGION_NAMES, COUNTRY_NAME: COUNTRY_NAME, HOST_BUFFER_KM: HOST_BUFFER_KM,
+  EXPORT_FOLDER: EXPORT_FOLDER, EXPORT_CRS: EXPORT_CRS, SCALE_M: SCALE_M,
+  // Written by script 01, read by script 02
   HOST_REGION_ASSET: ASSET_FOLDER + '/STARR_host_region_' + RUN_ID,
-  EXCLUSION_ASSET:   ASSET_FOLDER + '/STARR_exclusions_' + RUN_ID,
-
-  // ── Donor exclusions (§7.3.4.8, A1.2.2) ──
-  LMZ_ASSET:               '',           // Leakage Monitoring Zone; '' = provisional buffer below
-  CONTROL_EXCLUSION_KM:    5,
-  EXCLUDE_PROTECTED_AREAS: true,
-  WDPA_ASSET:              'WCMC/WDPA/current/polygons',   // use a dated version before the lock
-  DONOR_EXCLUSION_ASSETS: {
-    mining: ['projects/sat-io/open-datasets/global-mining/global_mining_polygons',
-             'projects/sat-io/open-datasets/global-mining/global_mining_footprints'],
-    third_party_carbon:  [],
-    non_carbon_planting: [],
-    other:               []
-  },
-  DONOR_EXCLUSION_NONE_FOUND: [],
-
-  // ── Eligibility (polygon tables uploaded as assets) ──
-  ELIGIBLE_ASSET:  '',                   // Eligible_FNF_fullBuffer: keep the donor inside it
-  FOREST_T0_ASSET: '',                   // FNF18_fullBuffer: remove; '' if ELIGIBLE_ASSET has no forest
-  // Donor shapefile (one feature); the exact donor area stays the 30 m exclusion raster
-  DONOR_POLYGON_SCALE_M: 90,
-  DONOR_MIN_PATCH_HA:    5,
-
-  // ── Tenure (Table 11) ──
-  TENURE_ASSET:            '',
-  TENURE_DECLARED_UNIFORM: '',           // e.g. 'Communal (customary)' with documentation
-
-  // ── Land cover for the woody stratum (own classification, year before the start) ──
-  LANDCOVER_SOURCE: 'own',               // 'own' | 'auto' (global maps, tests only)
-  OWN_LULC_ASSET:   '',                  // id, or list; entries may be {id, from: [..], to: [..]}
-  OWN_LULC_YEAR:    null,                // e.g. 2017 for Idiofa
-  OWN_LULC_GROUPS:  [],                  // [{ group: 3, codes: [1] }, ...] from the legend
-  ALLOW_POST_START_STRATUM: false,       // true only as a documented deviation (A1.3.1)
-
-  // ── Canopy height for the stratum ──
-  CHM_SOURCE:            'glad_epoch',   // GLAD 30 m, latest epoch before T0 (Idiofa -> 2015)
-  CHM_PRECOMPUTED_ASSET: '',
-
-  // ── Optional / cost ──
-  INCLUDE_SOC:      false,
-  SOC_ASSET:        '',
-  HEAVY_GEE_AUDITS: false,
-  MAP_PREVIEW:      false
+  DONOR_ASSET:       ASSET_FOLDER + '/STARR_donor_' + RUN_ID
 };

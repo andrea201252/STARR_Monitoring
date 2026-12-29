@@ -381,9 +381,9 @@ def run_comparison(extents: list | None = None,
                    output_dir: Path | str | None = None,
                    run_step_05: bool = False,
                    run_id_base: str | None = None,
-                   fnf_shapefile: str | None = None,
+                   donor_exclusions: str | list | None = None,
+                   pa_exclusions: str | list | None = None,
                    eligible_shapefile: str | None = None,
-                   use_eligibility: bool = True,
                    outputs_dirname: str | None = None) -> dict:
     """
     Runs the Steps 01-04 pipeline for each extent and aggregates the results.
@@ -402,13 +402,10 @@ def run_comparison(extents: list | None = None,
     run_id_base : str | None
         Prefix of the GEE TIFs (e.g. "Idiofa_Lobi_2018_buf50km_...").
         None / "" = wildcard (finds all the TIFs in the folder).
-    fnf_shapefile : str | None
-        Path of the FNF18 shapefile. None = filter disabled.
+    donor_exclusions, pa_exclusions : str | list | None
+        Polygon shapefiles of the land to remove from the donor pool / the Activity Area.
     eligible_shapefile : str | None
-        Path of the Eligible_FNF shapefile. None = filter disabled.
-    use_eligibility : bool
-        If True (default) applies the Eligible_FNF filter to the donor
-        (conservative). If False the donor uses the entire non-forest area.
+        Optional: the donor keeps only the land inside this layer.
 
     Returns
     -------
@@ -456,9 +453,9 @@ def run_comparison(extents: list | None = None,
                 donor_extent_km    = ext,
                 run_id_base        = run_id_base  or "",
                 base_dir           = str(base_dirs[0]),
-                fnf_shapefile      = fnf_shapefile,
+                donor_exclusions   = donor_exclusions,
+                pa_exclusions      = pa_exclusions,
                 eligible_shapefile = eligible_shapefile,
-                use_eligibility    = use_eligibility,
                 outputs_dirname    = outputs_dirname,
             )
             m = extract_metrics(result)
@@ -503,7 +500,7 @@ def run_comparison(extents: list | None = None,
             "NO extent satisfies all criteria.\n"
             "Suggested actions:\n"
             "  1. Increase the maximum buffer (> 60 km)\n"
-            "  2. Check the quality of the Eligible_FNF and FNF18 shapefiles\n"
+            "  2. Check the exclusion shapefiles and the forest map at T0\n"
             "  3. Check which Step 02/03 test fails (matching_summary.json, twin_test_report.json)\n"
             "  4. Check the NDVI coverage in the donor TIF\n"
             "  Note: pre-registered margins cannot be relaxed after outcomes are seen (A1.2.1);\n"

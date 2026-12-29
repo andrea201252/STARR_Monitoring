@@ -1,10 +1,14 @@
 // ============================================================
 // GOLD STANDARD STARR – Track 1 SEMDB
-// RASTER-FIRST PIPELINE — v11, aligned with STARR v1.0 (GS4GG PAA M400-20, 23/12/2026)
+// GEE SCRIPT 2 — COVARIATES (v12, STARR v1.0, GS4GG PAA M400-20, 23/12/2026)
 //
-// GEE export strategy: export ALL pixels with valid covariates and
-// non-permanent-water. The forest/non-forest filter and eligible areas are
-// applied in Python (Step 01) using two local shapefiles on Drive.
+// Covariates are extracted ONLY on the final donor pool saved by script 1 (host region minus
+// forest at T0) and on the Activity Area. A pixel is exported when all its covariates are valid
+// and it is not permanent water. No exclusion is applied here: leakage zone, protected areas,
+// mining, other projects... are removed in the notebook / ArcGIS tool with dissolved shapefiles.
+//
+// OUTPUT (Drive): covariates_project_<RUN_ID>.tif, covariates_donor_<RUN_ID>.tif,
+//                 data_sources_<RUN_ID>.csv, run_parameters_<RUN_ID>.csv
 //
 // COVARIATES (Table 11, §7.3.4.6, Annex 1 A1.3.1)      band             use in Step 02
 //   Soil texture (USDA class, HWSD2)                   TEXTURE_USDA     exact
@@ -33,8 +37,7 @@
 //     own supervised LULC classification of the year before the start (default); global maps
 //     (WorldCover 2021, or GLC_FCS30D for starts up to 2021) only for tests. The CHM is used only
 //     to stratify, never as a continuous covariate.
-//   - Precipitation is checked through SMD < 0.1 only (Table 11); the optional donor cut
-//     DONOR_PRECIP_MARGIN_MM is off by default.
+//   - Precipitation is checked through SMD < 0.1 only (Table 11).
 //   - Canopy height from GLAD 30 m by default (CHM_SOURCE): Meta 1 m aggregated on the fly
 //     cost ~10^5 EECU-s on a 9,000 km2 buffer.
 //   - SOC OFF by default, distance to roads removed (not in Table 11); TENURE_DECLARED_UNIFORM for
@@ -46,8 +49,6 @@
 //   - START_DATE: no covariate uses images acquired on or after the activity start
 //     date (A1.3.1). NDVI_t0 used to be the season AFTER 1 January of T0.
 //   - New bands: tenure, ecoregion, TEXTURE_USDA, woody_class, canopy_height_m
-//   - Donor exclusions by category, exported as a map and with their effect on the
-//     donor pool and on the covariate balance (§7.3.4.8, A1.4.3)
 //   - Data-source table and run parameters exported as CSV (A1.4.1)
 //   - Fixed 30 m grid and explicit nodata value in the exported rasters (A1.1.2)
 //   - The console ends with the list of inputs that are still missing
@@ -58,33 +59,25 @@
 // 0. USER INPUTS
 // ────────────────────────────────────────────────────────────
 
-// ── SETTINGS (nested code) ──
-// Project values are set by hand ONCE in STARR_GEE_00_Settings.js and loaded here with
-// require(). Copy that script into the Code Editor and put its path below (Owner repo path +
-// ':' + folder/script). '' = use the defaults written in this script.
-var SETTINGS_PATH = '';   // e.g. 'users/<owner>/<repo>:STARR/00_Settings'
-var S = SETTINGS_PATH !== '' ? require(SETTINGS_PATH).settings : {};
+// Path of the settings script, e.g. 'users/<owner>/<repo>:STARR/00_Settings'. Project values are
+// set there, once; the options below are methodological and rarely change.
+var SETTINGS_PATH = '';
+
+if (SETTINGS_PATH === '') throw new Error('Set SETTINGS_PATH to the path of your 00_Settings script.');
+var S = require(SETTINGS_PATH).settings;
 function setting(name, dflt) { return S[name] !== undefined ? S[name] : dflt; }
-if (SETTINGS_PATH !== '') print('Settings loaded from ' + SETTINGS_PATH + ' (project: ' + S.PROJECT_NAME + ')');
+print('Project: ' + S.PROJECT_NAME + ' | run: ' + S.RUN_ID);
 
-// GEE SCRIPT 2 OF 2. Run STARR_GEE_01_HostRegion.js first (same RUN_ID, EXPORT_CRS, SCALE_M)
-// and set the two assets it writes: the covariates are then clipped to the saved host region
-// and the saved exclusion raster, instead of rebuilding buffers, intersections and exclusion
-// masks in every export task. '' = old behaviour (everything built here).
-var HOST_REGION_ASSET = setting('HOST_REGION_ASSET', '');   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_host_region_<RUN_ID>'
-var EXCLUSION_ASSET   = setting('EXCLUSION_ASSET', '');   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_exclusions_<RUN_ID>'
+var PROJECT_ASSET     = S.PROJECT_ASSET;
+var HOST_REGION_ASSET = S.HOST_REGION_ASSET;      // written by script 1
+var DONOR_ASSET       = S.DONOR_ASSET;            // written by script 1
+var ECOREGION_NAMES   = S.ECOREGION_NAMES;
+var COUNTRY_NAME      = S.COUNTRY_NAME;
 
-var PROJECT_ASSET = setting('PROJECT_ASSET', 'projects/giscentral-gee/assets/Idiofa_lobi/Final_PA_NoPlant_ForGEE');
-
-// RESOLVE 2017 ecoregion(s) that contain the Activity Area. With more than one,
-// Step 02 still matches only inside the same ecoregion.
-var ECOREGION_NAMES = setting('ECOREGION_NAMES', ['Southern Congolian forest-savanna']);
-var COUNTRY_NAME    = setting('COUNTRY_NAME', 'Democratic Republic of the Congo');
-
-var T0_YEAR     = setting('T0_YEAR', 2018);
+var T0_YEAR     = S.T0_YEAR;
 // Activity start date, 'YYYY-MM-DD', in T0_YEAR. If empty, 1 January of T0_YEAR is
 // used, so that nothing observed during T0_YEAR enters the covariates.
-var START_DATE  = setting('START_DATE', '');
+var START_DATE  = S.START_DATE;
 // Table 11 vegetation history: annual NDVI of the MATCH_YEARS years before the start.
 var MATCH_YEARS = 5;
 // Pre-trend test (Step 03, §7.3.4.9-10): PRETREND_YEARS before the start, one composite
@@ -95,13 +88,10 @@ var PRETREND_YEARS      = 5;
 var PRETREND_STEP_YEARS = 1;
 // A pixel needs at least this many valid 2-year composites (out of PRETREND_YEARS / step).
 var MIN_VALID_PERIODS   = 4;
-var SCALE_M     = setting('SCALE_M', 30);
+var SCALE_M     = S.SCALE_M;
 
-var RUN_ID        = setting('RUN_ID', 'Idiofa_Lobi_2018_STARRv1_v11');
-var EXPORT_FOLDER = setting('EXPORT_FOLDER', 'Idiofa_Lobi_v11');
-
-// Donor search buffer around the PA (ignored when HOST_REGION_ASSET is set: script 1 fixes it).
-var MAX_DISTANCE_FROM_PROJECT_KM = setting('MAX_DISTANCE_FROM_PROJECT_KM', 100);
+var RUN_ID        = S.RUN_ID;
+var EXPORT_FOLDER = S.EXPORT_FOLDER;
 
 // ── TENURE (Table 11: matched units share the same Tenure Status) ──
 // Project-specific layer covering the Activity Area AND the donor search zone.
@@ -115,7 +105,7 @@ var TENURE_PROPERTY = setting('TENURE_PROPERTY', 'tenure');
 var TENURE_CLASSES  = setting('TENURE_CLASSES', ['Communal', 'Private', 'State']);
 // Without a tenure layer (the usual case in rural Africa): when the whole host region is under
 // ONE documented regime (e.g. customary/communal land), declare it here. No band is exported;
-// concessions, protected areas and private titles must be masked (DONOR_EXCLUSION_ASSETS),
+// concessions, protected areas and private titles must be in the donor exclusion shapefile,
 // the regime documented with legal sources and community consultation, and Step 02 run with
 // matching.tenure_declared_uniform = true in the specification JSON. Confirm with the VVB.
 var TENURE_DECLARED_UNIFORM = setting('TENURE_DECLARED_UNIFORM', '');   // e.g. 'Communal (customary)'; '' = not declared
@@ -153,22 +143,10 @@ var TENURE_DECLARED_UNIFORM = setting('TENURE_DECLARED_UNIFORM', '');   // e.g. 
 var WOODY_SOURCE       = 'glc_chm';
 var WOODY_CLASS_ASSET  = '';
 var LANDCOVER_SOURCE   = setting('LANDCOVER_SOURCE', 'own');                    // 'own' | 'auto'
-// Own classification: image asset id, or a LIST of ids (e.g. project area + donor pool
-// tiles, same legend) mosaicked in order (first listed wins where they overlap).
-// First band = class code, 0 = nodata. An entry can also be { id: '...', from: [..], to: [..] }
-// to recode a map with another legend onto the common one (codes not in 'from' are dropped;
-// use this when 0 is a real class). Year of the classification below.
-var OWN_LULC_ASSET     = setting('OWN_LULC_ASSET', '');
-var OWN_LULC_YEAR      = setting('OWN_LULC_YEAR', null);                     // e.g. 2024 for a 2025 start, 2017 for Idiofa
-// Class code of the asset → stratum group (same group numbers as below). Adapt to the
-// legend of the classification; codes not listed (e.g. water, built-up) are dropped.
-var OWN_LULC_GROUPS = setting('OWN_LULC_GROUPS', [
-  { group: 3, codes: [1] },   // forest
-  { group: 4, codes: [2] },   // shrubland
-  { group: 1, codes: [3] },   // cropland
-  { group: 5, codes: [4] },   // grassland
-  { group: 8, codes: [6] }    // bare soil   (5 = water: dropped)
-]);
+// Own classification = LULC_T0_ASSET of Settings (value 1 = forest), when LULC_T0_TYPE is 'lulc'.
+var OWN_LULC_ASSET  = setting('LULC_T0_TYPE', 'lulc') === 'lulc' ? S.LULC_T0_ASSET : '';
+var OWN_LULC_YEAR   = S.LULC_T0_YEAR;
+var OWN_LULC_GROUPS = S.LULC_GROUPS;
 var WORLDCOVER_ASSET   = 'ESA/WorldCover/v200';
 var WORLDCOVER_YEAR    = 2021;
 var WORLDCOVER_MIXED_SHARE = 0.6;                  // PROPOSAL: fix in the pre-registration.
@@ -230,44 +208,6 @@ var ALLOW_POST_START_STRATUM = setting('ALLOW_POST_START_STRATUM', false);
 var INCLUDE_SOC           = setting('INCLUDE_SOC', false);
 var SOC_ASSET             = setting('SOC_ASSET', '');
 
-// ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
-// Leakage Monitoring Zone: risk-based polygon delineated under Section 10.4.7-10.4.9
-// (mobility of displaced activities, land suitability, tenure, access...).
-// It MUST be excluded from the donor pool. Upload it as an asset and set its id here.
-var LMZ_ASSET = setting('LMZ_ASSET', '');
-// Provisional only: used when LMZ_ASSET is empty. STARR v1.0 replaced the fixed
-// 5 km exclusion with the risk-based LMZ; a fixed distance does not replace it
-// (A1.2.2), so the export prints a warning until LMZ_ASSET is set.
-var CONTROL_EXCLUSION_KM = setting('CONTROL_EXCLUSION_KM', 5);
-// Protected areas are masked from the donor pool (WDPA, polygons). 'current' changes
-// every month: before locking the donor pool, set a dated version
-// ('WCMC/WDPA/YYYYMM/polygons') so that the export can be reproduced.
-var EXCLUDE_PROTECTED_AREAS = setting('EXCLUDE_PROTECTED_AREAS', true);
-var WDPA_ASSET = setting('WDPA_ASSET', 'WCMC/WDPA/current/polygons');
-// Other areas to mask (FeatureCollection asset ids, polygons), by category. The mining
-// layers are global and incomplete: add local concessions. The other lists are
-// project-specific; the console warns while they are empty.
-var DONOR_EXCLUSION_ASSETS = setting('DONOR_EXCLUSION_ASSETS', {
-  mining: [
-    'projects/sat-io/open-datasets/global-mining/global_mining_polygons',
-    'projects/sat-io/open-datasets/global-mining/global_mining_footprints'
-  ],
-  third_party_carbon:  [],
-  non_carbon_planting: [],
-  other:               []
-});
-// Categories checked by the project with no such area found in the donor search zone
-// (keep the evidence for the PDD), e.g. ['third_party_carbon'].
-var DONOR_EXCLUSION_NONE_FOUND = setting('DONOR_EXCLUSION_NONE_FOUND', []);
-
-var CLIP_TO_COUNTRY = setting('CLIP_TO_COUNTRY', true);
-
-// Mean annual precipitation: Table 11 sets NO threshold. It asks for the same L3 ecoregion
-// and treats precipitation as a continuous covariate balanced under SMD < 0.1 (Step 02).
-// So no precipitation cut by default. Optional host-region cut (Activity Area range ± margin,
-// mm/yr) only if justified and pre-registered; null = off (default, Andrea 2026-12-28).
-var DONOR_PRECIP_MARGIN_MM = null;
-
 var WATER_OCCURRENCE_THRESHOLD = 60;
 
 
@@ -276,7 +216,7 @@ var WATER_OCCURRENCE_THRESHOLD = 60;
 var CLOUD_COVER_MAX = 70;
 var MIN_VALID_YEARS = 4;
 
-var EXPORT_CRS = setting('EXPORT_CRS', 'EPSG:32734');   // UTM 34S (Idiofa); Muraca = 'EPSG:32736'
+var EXPORT_CRS = S.EXPORT_CRS;   // UTM 34S (Idiofa); Muraca = 'EPSG:32736'
 
 // Nodata value of the exported rasters. Step 01 drops a pixel if any band is nodata.
 var NODATA = -9999;
@@ -287,10 +227,8 @@ var AUDIT_SCALE_M = 100;
 // COST CONTROL. Every console print, polygon export or audit table that reads the covariate
 // stack makes Earth Engine recompute the whole stack (10 years of Landsat composites, the
 // stratum...) over the full donor zone: each one costs about as much as the raster export.
-// false (DEFAULT): only the two covariate rasters, the boundaries, the exclusion map and the
-// metadata tables (sources, parameters) are exported; area/balance audits are computed in
-// Python from the downloaded rasters. true: also the console diagnostics, the valid-area
-// polygons and the audit_areas_/audit_balance_ tables (several times the cost).
+// false (DEFAULT): only the two rasters and the metadata tables; area losses and SMD are reported
+// by Steps 01-02. true: also the console diagnostics and the audit_areas_ table.
 var HEAVY_GEE_AUDITS = setting('HEAVY_GEE_AUDITS', false);
 // Map layers are computed tile by tile while you look at them and are billed too.
 var MAP_PREVIEW = setting('MAP_PREVIEW', false);
@@ -328,39 +266,10 @@ function isoDate(y, m, d) {
   return new Date(Date.UTC(y, m - 1, d)).toISOString().slice(0, 10);
 }
 
-function fcFromGeom(geom) {
-  return ee.FeatureCollection([ee.Feature(geom)]);
-}
-
-function safeIntersect(g1, g2) {
-  return ee.Geometry(g1).intersection(ee.Geometry(g2), ee.ErrorMargin(100));
-}
 
 // Client-side list of {property: value} → table without geometry.
 function tableFc(rows) {
   return ee.FeatureCollection(rows.map(function (r) { return ee.Feature(null, r); }));
-}
-
-// Intersections and differences leave points and lines where two borders only touch. They
-// have no area, and a shapefile refuses them.
-function polygonsOnly(geom) {
-  var parts = ee.Geometry(geom).geometries().map(function (g) {
-    g = ee.Geometry(g);
-    return ee.Feature(g, { gtype: g.type() });
-  });
-  return ee.FeatureCollection(parts)
-    .filter(ee.Filter.inList('gtype', ['Polygon', 'MultiPolygon']))
-    .geometry(ee.ErrorMargin(1));
-}
-function cleanGeom(geom) {
-  return polygonsOnly(ee.Geometry(geom)
-    .buffer(0,    ee.ErrorMargin(1))
-    .dissolve(    ee.ErrorMargin(1))
-    .buffer(0,    ee.ErrorMargin(1)));
-}
-
-function addAreaHa(f) {
-  return f.set('area_ha', f.geometry().area(ee.ErrorMargin(1)).divide(10000));
 }
 
 function areaHa(maskImg, geom, scale) {
@@ -374,57 +283,6 @@ function areaHa(maskImg, geom, scale) {
       bestEffort: true,
       tileScale: 4
     }).get('area');
-}
-
-function polygonOnlyFc(fc, label) {
-  fc = ee.FeatureCollection(fc).map(function(f) {
-    // buffer(0) on a GeometryCollection returns a MultiPolygon
-    // keeping only the polygonal parts — it is the most robust way in GEE
-    var g0 = ee.Geometry(f.geometry()).buffer(0, ee.ErrorMargin(10));
-    return ee.Feature(g0, f.toDictionary())
-      .set('_gtype0', g0.type())
-      .set('_src', label);
-  });
-
-  print(label + ' geometry type histogram:', fc.aggregate_histogram('_gtype0'));
-
-  var out = fc
-    .filter(ee.Filter.inList('_gtype0', ['Polygon', 'MultiPolygon']))
-    .map(function(f) {
-      return ee.Feature(cleanGeom(f.geometry()), {
-        runid: RUN_ID, t0: T0_YEAR, src: label, typ: 'PA'
-      });
-    }).map(addAreaHa);
-
-  print(label + ' polygon features kept:', out.size());
-  return out;
-}
-
-function maskToPolygonFc(maskImg, geom, label, scale) {
-  var maskBinary = ee.Image(1)
-    .updateMask(maskImg)
-    .rename('mask')
-    .toByte()
-    .clip(geom);
-  var vectors = maskBinary.reduceToVectors({
-    geometry: geom,
-    crs: EXPORT_CRS,
-    scale: scale,
-    geometryType: 'polygon',
-    eightConnected: true,
-    labelProperty: 'maskval',
-    reducer: ee.Reducer.countEvery(),
-    maxPixels: 1e13,
-    tileScale: 8,
-    bestEffort: false
-  });
-  return vectors.map(function(f) {
-    return ee.Feature(
-      ee.Geometry(f.geometry()).buffer(0, ee.ErrorMargin(1)),
-      { name: label, typ: label, runid: RUN_ID, t0: T0_YEAR,
-        scale_m: scale, pixcnt: f.get('count') }
-    );
-  }).map(addAreaHa);
 }
 
 
@@ -447,56 +305,19 @@ if (isoDate(START_YMD[0], START_YMD[1], START_YMD[2]) !== START_DATE || START_YM
 // ────────────────────────────────────────────────────────────
 
 var projectFc   = ee.FeatureCollection(PROJECT_ASSET);
-var projectGeom = projectFc.geometry();
-print('Project geometry type:', projectGeom.type());
-
+var projectGeom = projectFc.geometry(ee.ErrorMargin(1));
+var hostGeom    = ee.FeatureCollection(HOST_REGION_ASSET).geometry();       // outline, script 1
 var ecoregionFc = ee.FeatureCollection('RESOLVE/ECOREGIONS/2017')
   .filter(ee.Filter.inList('ECO_NAME', ECOREGION_NAMES));
-print('Ecoregions that intersect the Activity Area (compare with ECOREGION_NAMES):',
-  ee.FeatureCollection('RESOLVE/ECOREGIONS/2017').filterBounds(projectGeom)
-    .aggregate_array('ECO_NAME'));
-var ecoGeom = cleanGeom(ecoregionFc.geometry());
-var analysisEcoGeom = ecoGeom;
-if (CLIP_TO_COUNTRY) {
-  var countryFc = ee.FeatureCollection('FAO/GAUL_SIMPLIFIED_500m/2015/level0')
-    .filter(ee.Filter.eq('ADM0_NAME', COUNTRY_NAME));
-  analysisEcoGeom = cleanGeom(safeIntersect(ecoGeom, countryFc.geometry()));
-}
 
-var projectBufferGeom    = cleanGeom(
-  projectGeom.buffer(MAX_DISTANCE_FROM_PROJECT_KM * 1000, ee.ErrorMargin(100)));
-var projectExclusionGeom;
-if (LMZ_ASSET !== '') {
-  var lmzFc = ee.FeatureCollection(LMZ_ASSET);
-  projectExclusionGeom = cleanGeom(projectGeom.union(lmzFc.geometry(), ee.ErrorMargin(10)));
-  print('Donor exclusion: Activity Area + Leakage Monitoring Zone (' + LMZ_ASSET + ')');
-} else {
-  projectExclusionGeom = cleanGeom(
-    projectGeom.buffer(CONTROL_EXCLUSION_KM * 1000, ee.ErrorMargin(100)));
-  gap('LMZ_ASSET is empty: a provisional ' + CONTROL_EXCLUSION_KM + ' km exclusion was used. ' +
-      'Set the risk-based Leakage Monitoring Zone (Sections 10.4.7-10.4.9, A1.2.2).');
-}
-
-// Landsat analysis zone (wide — needed to collect images)
-var rawDonorSearchGeom = cleanGeom(
-  safeIntersect(projectBufferGeom, analysisEcoGeom));
-
-// Donor export zone: buffer ∩ ecoregion \ (Activity Area ∪ Leakage Monitoring Zone)
-// Does not apply forest/eligible filters — Python handles that with the shapefiles.
-var donorExportGeom = cleanGeom(
-  rawDonorSearchGeom.difference(projectExclusionGeom, ee.ErrorMargin(100)));
-
-if (HOST_REGION_ASSET !== '') {
-  var hostFc = ee.FeatureCollection(HOST_REGION_ASSET);
-  rawDonorSearchGeom = hostFc.filter(ee.Filter.eq('zone', 'search')).geometry();
-  donorExportGeom    = hostFc.filter(ee.Filter.eq('zone', 'donor')).geometry();
-  print('Host region read from ' + HOST_REGION_ASSET + ' (buffer, ecoregion, country, LMZ fixed by script 1)');
-}
+// Final donor pool of script 1 (1 = donor) and Activity Area: nothing is computed elsewhere.
+var donorArea   = ee.Image(DONOR_ASSET).select(0).eq(1).unmask(0, false);
+var projectArea = ee.Image(0).byte().paint(projectFc, 1);
+var studyArea   = donorArea.or(projectArea);
 
 print('RUN_ID:', RUN_ID, '| Start date:', START_DATE, '| CRS:', EXPORT_CRS, '| Scale:', SCALE_M, 'm');
 print('NDVI season:', NDVI_SEASON, '| stat:', NDVI_COMPOSITE_STAT, '| USE_L9:', USE_L9);
-print('Donor export geometry type:', donorExportGeom.type());
-print('Forest/eligible filters: applied in Python (Step 01) with Drive shapefiles.');
+print('Donor pool: ' + DONOR_ASSET);
 
 
 // ────────────────────────────────────────────────────────────
@@ -510,7 +331,7 @@ function maskL89_QA(img) {
     .and(qa.bitwiseAnd(1 << 2).eq(0))        // cirrus
     .and(qa.bitwiseAnd(1 << 3).eq(0))        // cloud
     .and(qa.bitwiseAnd(1 << 4).eq(0));       // cloud shadow
-  return img.updateMask(msk).updateMask(img.select('QA_RADSAT').eq(0));
+  return img.updateMask(msk).updateMask(img.select('QA_RADSAT').eq(0)).updateMask(studyArea);
 }
 
 function prepL89(img) {
@@ -601,15 +422,15 @@ function compositeNDVI(col) {
 
 function annualNDVI(k) {
   var w   = preStartWindow(k);
-  var col = l89Collection(w.start, w.end, rawDonorSearchGeom);
+  var col = l89Collection(w.start, w.end, hostGeom);
   return compositeOrEmpty(col);
 }
 
 // Composite of the seasonal windows of years kOld..kNew before the start (kOld >= kNew).
 function periodNDVI(kOld, kNew) {
-  var col = l89Collection(preStartWindow(kNew).start, preStartWindow(kNew).end, rawDonorSearchGeom);
+  var col = l89Collection(preStartWindow(kNew).start, preStartWindow(kNew).end, hostGeom);
   for (var k = kNew + 1; k <= kOld; k++) {
-    col = col.merge(l89Collection(preStartWindow(k).start, preStartWindow(k).end, rawDonorSearchGeom));
+    col = col.merge(l89Collection(preStartWindow(k).start, preStartWindow(k).end, hostGeom));
   }
   return compositeOrEmpty(col);
 }
@@ -619,7 +440,7 @@ function compositeOrEmpty(col) {
                .updateMask(ee.Image.constant(0));
   return ee.Image(ee.Algorithms.If(
     col.size().gt(0),
-    compositeNDVI(col).toFloat().clip(rawDonorSearchGeom),
+    compositeNDVI(col).toFloat().clip(hostGeom),
     empty
   ));
 }
@@ -651,13 +472,13 @@ print('--- Landsat scenes (' + (USE_L9 ? 'L8+L9' : 'only L8')
       + ') per pre-start year [' + NDVI_SEASON + '] ---');
 ndviYears.forEach(function (n) {
   print(n.band + ' [' + n.window.start + ' → ' + n.window.end + '):',
-        l89Collection(n.window.start, n.window.end, rawDonorSearchGeom).size());
+        l89Collection(n.window.start, n.window.end, hostGeom).size());
 });
 print('--- Landsat scenes per pre-trend period [' + NDVI_SEASON + '] ---');
 trendPeriods.forEach(function (p) {
   var n = ee.Number(0);
   for (var k = p.kNew; k <= p.kOld; k++) {
-    n = n.add(l89Collection(preStartWindow(k).start, preStartWindow(k).end, rawDonorSearchGeom).size());
+    n = n.add(l89Collection(preStartWindow(k).start, preStartWindow(k).end, hostGeom).size());
   }
   print(p.band + ' [' + p.start + ' → ' + p.end + '):', n);
 });
@@ -674,26 +495,18 @@ if (OLDEST_NDVI_START < LEGACY_LANDSAT_END && USE_LEGACY_LANDSAT) {
 
 
 // ────────────────────────────────────────────────────────────
-// 4. MASKS — PERMANENT WATER ONLY
-//
-// In this version NO forest/nonforest filter is applied
-// in GEE. All pixels with valid covariates are exported.
-// The forest/eligible filtering is applied in Python (Step 01)
-// using the shapefiles on Drive:
-//   FNF18_fullBuffer.shp       -> excludes forest areas at T0
-//   Eligible_FNF_fullBuffer.shp -> keeps only eligible areas
+// 4. MASKS — PERMANENT WATER
 // ────────────────────────────────────────────────────────────
 
 var permanentWaterMask = ee.Image('JRC/GSW1_4/GlobalSurfaceWater')
   .select('occurrence')
   .unmask(0)
   .gte(WATER_OCCURRENCE_THRESHOLD)
-  .clip(rawDonorSearchGeom)
+  .clip(hostGeom)
   .rename('permanent_water');
 
-// Mask only permanent water; the forest filter is delegated to Python.
-var baseMaskDonor   = permanentWaterMask.not().clip(donorExportGeom);
-var baseMaskProject = permanentWaterMask.not().clip(projectGeom);
+var baseMaskDonor   = permanentWaterMask.not().and(donorArea);
+var baseMaskProject = permanentWaterMask.not().and(projectArea);
 
 
 // ────────────────────────────────────────────────────────────
@@ -701,13 +514,13 @@ var baseMaskProject = permanentWaterMask.not().clip(projectGeom);
 // ────────────────────────────────────────────────────────────
 
 var elevation = ee.Image("USGS/SRTMGL1_003")
-  .select('elevation').rename('elevation').toFloat().clip(rawDonorSearchGeom);
+  .select('elevation').rename('elevation').toFloat().clip(hostGeom);
 
 var slopeDeg = ee.Terrain.slope(elevation)
-  .rename('slope_deg').toFloat().clip(rawDonorSearchGeom);
+  .rename('slope_deg').toFloat().clip(hostGeom);
 
 var precip = ee.Image('WORLDCLIM/V1/BIO')
-  .select('bio12').rename('precip_mm_yr').toFloat().clip(rawDonorSearchGeom);
+  .select('bio12').rename('precip_mm_yr').toFloat().clip(hostGeom);
 
 // SOC in t/ha. Mask the nodata/0 so they do not enter the pool as zeros.
 var socSource = !INCLUDE_SOC ? null
@@ -717,25 +530,25 @@ var soc = null;
 if (socSource !== null) {
   socSource = socSource.select([0]);
   soc = socSource.updateMask(socSource.gt(0))
-    .rename('SOC_g_kg').toFloat().clip(rawDonorSearchGeom);
+    .rename('SOC_g_kg').toFloat().clip(hostGeom);
 } else {
   print('SOC not exported (INCLUDE_SOC = ' + INCLUDE_SOC + '; not required by Table 11).');
 }
 
 var hwsdSmu = ee.Image('projects/sat-io/open-datasets/FAO/HWSD_V2_SMU');
 var hwsd2 = hwsdSmu
-  .select('WRB2_CODE').rename('WRB2_CODE').toFloat().clip(rawDonorSearchGeom);
+  .select('WRB2_CODE').rename('WRB2_CODE').toFloat().clip(hostGeom);
 
 // USDA texture class of the dominant soil (1-13, HWSD2 legend). Read directly: the soil
 // group alone does not give it (Acrisols are 55% sandy loam and 43% clay loam).
 var textureUsda = hwsdSmu.select('TEXTURE_USDA');
 textureUsda = textureUsda.updateMask(textureUsda.gte(1).and(textureUsda.lte(13)))
-  .rename('TEXTURE_USDA').toFloat().clip(rawDonorSearchGeom);
+  .rename('TEXTURE_USDA').toFloat().clip(hostGeom);
 
 var ecoregion = ee.Image(0).float()
   .paint(ecoregionFc, 'ECO_ID')
   .selfMask()
-  .rename('ecoregion').toFloat().clip(rawDonorSearchGeom);
+  .rename('ecoregion').toFloat().clip(hostGeom);
 
 
 
@@ -750,7 +563,7 @@ if (TENURE_ASSET !== '') {
     tenure = ee.Image(TENURE_ASSET).select([0]);
     tenureLegend = 'class codes of the source image';
   } else {
-    var tenureFc = ee.FeatureCollection(TENURE_ASSET).filterBounds(rawDonorSearchGeom);
+    var tenureFc = ee.FeatureCollection(TENURE_ASSET).filterBounds(hostGeom);
     tenure = ee.Image(0).int();
     TENURE_CLASSES.forEach(function (name, i) {
       var code = 1 << i;
@@ -762,7 +575,7 @@ if (TENURE_ASSET !== '') {
     print('Tenure values in the layer (all must be in TENURE_CLASSES):',
           tenureFc.aggregate_histogram(TENURE_PROPERTY));
   }
-  tenure = tenure.selfMask().rename('tenure').toFloat().clip(rawDonorSearchGeom);
+  tenure = tenure.selfMask().rename('tenure').toFloat().clip(hostGeom);
   print('Tenure legend:', tenureLegend);
 } else if (TENURE_DECLARED_UNIFORM !== '') {
   gap('Tenure declared uniform over the host region: "' + TENURE_DECLARED_UNIFORM + '". Document it ' +
@@ -784,15 +597,15 @@ var OWN_LULC_LIST = (Array.isArray(OWN_LULC_ASSET) ? OWN_LULC_ASSET : [OWN_LULC_
   .map(function (a) { return typeof a === 'string' ? { id: a } : a; });
 var USE_OWN_LULC = LANDCOVER_SOURCE === 'own' && OWN_LULC_LIST.length > 0;
 if (LANDCOVER_SOURCE === 'own' && OWN_LULC_LIST.length === 0) {
-  gap('OWN_LULC_ASSET is empty: the woody stratum uses a global map (WorldCover / GLC_FCS30D), ' +
-      'acceptable only for tests. Set the project\'s own LULC classification of the year before the start.');
+  gap("LULC_T0_TYPE is 'fnf': the woody stratum uses a global map (WorldCover / GLC_FCS30D), " +
+      'acceptable only for tests. Use a land-cover map with several classes at T0.');
 }
-if (USE_OWN_LULC && OWN_LULC_YEAR === START_YMD[0] && ALLOW_POST_START_STRATUM) {
-  gap('DEVIATION (A1.3.1): the LULC classification is of the start year ' + OWN_LULC_YEAR +
-      ', not the year before. Allowed only because ALLOW_POST_START_STRATUM = true; justify in the PDD.');
-} else if (USE_OWN_LULC && !(OWN_LULC_YEAR < START_YMD[0])) {
-  throw new Error('OWN_LULC_YEAR must be set and earlier than the start year (' + START_YMD[0] +
-                  '), or equal to it with ALLOW_POST_START_STRATUM = true (documented deviation).');
+if (USE_OWN_LULC && !(OWN_LULC_YEAR <= START_YMD[0])) {
+  throw new Error('LULC_T0_YEAR must be set in Settings and not later than the start year (' + START_YMD[0] + ').');
+}
+if (USE_OWN_LULC && OWN_LULC_YEAR === START_YMD[0]) {
+  gap('DEVIATION (A1.3.1): the land-cover map is of the start year ' + OWN_LULC_YEAR +
+      ', not of the year before. Justify in the PDD that it does not show the activity.');
 }
 var USE_WORLDCOVER = !USE_OWN_LULC && START_YMD[0] > WORLDCOVER_YEAR;
 var GLC_YEAR = Math.min(START_YMD[0] - 1, GLC_LAST_YEAR);
@@ -846,7 +659,7 @@ if (WOODY_SOURCE === 'glc_chm') {
         .where(wcShare.lt(WORLDCOVER_MIXED_SHARE), 0)       // mixed pixel: height class only
         .updateMask(wcDropped.not());
     } else {
-      landcoverFine = ee.ImageCollection(GLC_ASSET).filterBounds(rawDonorSearchGeom).mosaic()
+      landcoverFine = ee.ImageCollection(GLC_ASSET).filterBounds(hostGeom).mosaic()
         .select('b' + (GLC_YEAR - GLC_FIRST_YEAR + 1)).rename('landcover_fine').toFloat();
       lcGroup = groupImage(landcoverFine, GLC_GROUPS);
       lcGroup = lcGroup.updateMask(lcGroup.gt(0));
@@ -860,7 +673,7 @@ if (WOODY_SOURCE === 'glc_chm') {
     } else if (CHM_SOURCE === 'glad') {
       // Native 30 m: nearest-neighbour onto the export grid, no aggregation.
       // Image collection of 7 regional tiles (EPSG:4326, ~27.8 m): mosaic, then nearest-neighbour.
-      chmMean = ee.ImageCollection(CHM_ASSET).filterBounds(rawDonorSearchGeom).mosaic().select([0]);
+      chmMean = ee.ImageCollection(CHM_ASSET).filterBounds(hostGeom).mosaic().select([0]);
       chmMean = chmMean.updateMask(chmMean.lte(60));            // > 60 = no data / water codes
     } else if (CHM_SOURCE === 'eth') {
       var eth = ee.Image(CHM_ASSET).select([0]);
@@ -869,7 +682,7 @@ if (WOODY_SOURCE === 'glc_chm') {
       gap('CHM_SOURCE = meta: 1 m canopy height aggregated on the fly over the whole buffer is very ' +
           'expensive. Export it once to a 30 m asset and set CHM_PRECOMPUTED_ASSET.');
       var chmCol = ee.ImageCollection(CHM_ASSET);
-      chmMean = chmCol.filterBounds(rawDonorSearchGeom).mosaic()
+      chmMean = chmCol.filterBounds(hostGeom).mosaic()
         .setDefaultProjection(chmCol.first().projection())
         .reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 1500, bestEffort: true })
         .reproject(GRID_30);
@@ -891,7 +704,7 @@ if (WOODY_SOURCE === 'glc_chm') {
   throw new Error("WOODY_SOURCE must be 'glc_chm', 'asset' or 'none'.");
 }
 if (woodyClass !== null) {
-  woodyClass = woodyClass.rename('woody_class').toFloat().clip(rawDonorSearchGeom);
+  woodyClass = woodyClass.rename('woody_class').toFloat().clip(hostGeom);
 }
 if (woodyClass === null) {
   gap('No woody vegetation stratum. NDVI alone is not accepted (§7.3.4.6, A1.3.4).');
@@ -955,7 +768,7 @@ print('Pre-trend NDVI bands:', PRETREND_FROM_ANNUAL
 // Note: a missing NDVI year or period is exported as nodata and kept by Step 01 (v11);
 // the minimum numbers of valid years / periods are applied here and in Steps 02-03.
 //
-// Does not include forest/nonforest filter — handled in Python.
+// Forest at T0 is already out of the donor pool (script 1).
 // ────────────────────────────────────────────────────────────
 
 var pixelAreaHa = ee.Image.pixelArea().divide(10000)
@@ -976,7 +789,7 @@ var covStackCore = ndviT0
 [ndviPeriodStack, soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
   if (img !== null) covStackCore = covStackCore.addBands(img);
 });
-covStackCore = covStackCore.clip(rawDonorSearchGeom).toFloat();
+covStackCore = covStackCore.updateMask(studyArea).toFloat();
 
 // Continuous covariates (SMD in Step 02): used for the statistics below.
 // NDVI_slope_5yr is not here: it is no longer a matching covariate (v11).
@@ -1019,74 +832,9 @@ var validCovMask = VALIDITY_CHECKS.reduce(function (acc, c) {
   return acc.and(c.mask);
 }, ee.Image(1)).rename('valid_covariate_mask');
 
-// Donor exclusion masks (§7.3.4.8, A1.2.2), one per category: 1 = excluded.
-// The Activity Area and the Leakage Monitoring Zone are already outside
-// donorExportGeom; they appear here only for the exclusion map.
-function paintMask(fcs) {
-  return fcs.reduce(function (img, fc) { return img.paint(fc, 1); }, ee.Image(0).byte());
-}
-
-var EXCLUSIONS = [];
-if (EXCLUSION_ASSET !== '') {
-  // Saved by script 1: bit 1 = Activity Area + LMZ (already outside donorExportGeom), other bits
-  // = donor exclusions.
-  EXCLUSIONS.push({ name: 'host_region_exclusions', code: 0, assets: [EXCLUSION_ASSET],
-    mask: ee.Image(EXCLUSION_ASSET).select(0).unmask(0).bitwiseAnd(254).gt(0).byte() });
-} else if (EXCLUDE_PROTECTED_AREAS) {
-  EXCLUSIONS.push({ name: 'protected_areas', code: 2, assets: [WDPA_ASSET],
-    mask: paintMask([ee.FeatureCollection(WDPA_ASSET)
-      .filterBounds(rawDonorSearchGeom)
-      .filter(ee.Filter.neq('STATUS', 'Proposed'))]) });
-  print('Protected areas known only as points, NOT masked (add their boundaries to "other"):',
-    ee.FeatureCollection(WDPA_ASSET.replace('/polygons', '/points'))
-      .filterBounds(donorExportGeom).aggregate_array('NAME'));
-} else {
-  gap('EXCLUDE_PROTECTED_AREAS = false: protected areas shall be excluded (§7.3.4.8).');
-}
-['mining', 'third_party_carbon', 'non_carbon_planting', 'other'].forEach(function (cat, i) {
-  if (EXCLUSION_ASSET !== '') return;   // already in the saved exclusion raster
-  var assets = DONOR_EXCLUSION_ASSETS[cat] || [];
-  if (assets.length > 0) {
-    EXCLUSIONS.push({ name: cat, code: 4 << i, assets: assets,
-      mask: paintMask(assets.map(function (a) {
-        return ee.FeatureCollection(a).filterBounds(rawDonorSearchGeom);
-      })) });
-  } else if (cat !== 'other' && DONOR_EXCLUSION_NONE_FOUND.indexOf(cat) < 0) {
-    gap('No layer for "' + cat + '" in DONOR_EXCLUSION_ASSETS (§7.3.4.8). If the check found ' +
-        'none in the donor zone, add it to DONOR_EXCLUSION_NONE_FOUND.');
-  }
-});
-
-if (DONOR_PRECIP_MARGIN_MM !== null) {
-  var paPrecip = precip.reduceRegion({ reducer: ee.Reducer.minMax(), geometry: projectGeom,
-    scale: 1000, maxPixels: 1e10, bestEffort: true });
-  var pMin = ee.Number(paPrecip.get('precip_mm_yr_min')).subtract(DONOR_PRECIP_MARGIN_MM);
-  var pMax = ee.Number(paPrecip.get('precip_mm_yr_max')).add(DONOR_PRECIP_MARGIN_MM);
-  print('Donor precipitation band (mm/yr, Activity Area range ± ' + DONOR_PRECIP_MARGIN_MM + '):', pMin, pMax);
-  EXCLUSIONS.push({ name: 'outside_precip_band', code: 64, assets: ['WORLDCLIM/V1/BIO bio12'],
-    mask: precip.lt(pMin).or(precip.gt(pMax)).unmask(0).byte() });
-}
-
-var exclusionCode = paintMask([fcFromGeom(projectExclusionGeom)]);        // 1 = PA + LMZ
-var donorExclusionMask = ee.Image(0).byte();
-EXCLUSIONS.forEach(function (e) {
-  donorExclusionMask = donorExclusionMask.or(e.mask);
-  exclusionCode = exclusionCode.add(e.mask.multiply(e.code));
-});
-donorExclusionMask = donorExclusionMask.rename('donor_excluded');
-exclusionCode = exclusionCode.rename('exclusion_code').toByte().clip(rawDonorSearchGeom);
-var exclusionLegend = '1 = Activity Area + Leakage Monitoring Zone' +
-  EXCLUSIONS.map(function (e) { return ', ' + e.code + ' = ' + e.name; }).join('') +
-  '; sums = overlaps, 0 = not excluded';
-print('Donor exclusion map legend:', exclusionLegend);
-
-// Final masks: valid covariates + no permanent water + not excluded
-// No forest filter — Python handles it.
-var donorBeforeExclusions = validCovMask.and(baseMaskDonor).clip(donorExportGeom);
-var donorValidMask   = donorBeforeExclusions.and(donorExclusionMask.not())
-  .clip(donorExportGeom).rename('donor_valid_mask');
-var projectValidMask = validCovMask.and(baseMaskProject)
-  .clip(projectGeom).rename('project_valid_mask');
+// Final masks: valid covariates, no permanent water, inside the donor pool / Activity Area.
+var donorValidMask   = validCovMask.and(baseMaskDonor).rename('donor_valid_mask');
+var projectValidMask = validCovMask.and(baseMaskProject).rename('project_valid_mask');
 
 
 if (HEAVY_GEE_AUDITS) {
@@ -1116,21 +864,17 @@ var _pixHa = (SCALE_M * SCALE_M) / 10000.0;   // ha per pixel (30m -> 0.09 ha)
 
 print('');
 print('=== DONOR DIAGNOSTICS (@ ' + DIAGNOSTIC_SCALE_M + ' m) ===');
-print('[D1] Donor search area (buffer∩eco \\ excl) ha:',
-  areaHa(ee.Image.constant(1).clip(donorExportGeom), donorExportGeom, DIAGNOSTIC_SCALE_M));
+print('[D1] Final donor pool ha:', areaHa(donorArea, hostGeom, DIAGNOSTIC_SCALE_M));
 print('[D2] WRB valid inside DONOR ha:',
-  areaHa(hwsdSoilMask.clip(donorExportGeom), donorExportGeom, DIAGNOSTIC_SCALE_M));
+  areaHa(hwsdSoilMask.clip(hostGeom), hostGeom, DIAGNOSTIC_SCALE_M));
 print('[D3] ndviAnnualEnoughData inside DONOR ha:',
-  areaHa(ndviAnnualEnoughData.clip(donorExportGeom), donorExportGeom, DIAGNOSTIC_SCALE_M));
+  areaHa(ndviAnnualEnoughData.clip(hostGeom), hostGeom, DIAGNOSTIC_SCALE_M));
 print('[D4] permanentWater.not() inside DONOR ha:',
-  areaHa(permanentWaterMask.not().clip(donorExportGeom), donorExportGeom, DIAGNOSTIC_SCALE_M));
-print('[D5] DONOR valid mask ha (before the Python forest/eligible filter):',
-  areaHa(donorValidMask, donorExportGeom, DIAGNOSTIC_SCALE_M));
+  areaHa(permanentWaterMask.not().clip(hostGeom), hostGeom, DIAGNOSTIC_SCALE_M));
+print('[D5] DONOR valid mask ha:',
+  areaHa(donorValidMask, hostGeom, DIAGNOSTIC_SCALE_M));
 print('[D6] DONOR valid pixel estimate (~area_ha / ' + _pixHa.toFixed(3) + '):',
-  ee.Number(areaHa(donorValidMask, donorExportGeom, DIAGNOSTIC_SCALE_M)).divide(_pixHa).round());
-print('NOTE: the forest/eligible filter is applied in Python (Step 01).');
-print('      FNF18_fullBuffer.shp -> excludes forest areas at T0');
-print('      Eligible_FNF_fullBuffer.shp -> keeps only eligible donor areas');
+  ee.Number(areaHa(donorValidMask, hostGeom, DIAGNOSTIC_SCALE_M)).divide(_pixHa).round());
 
 
 // ────────────────────────────────────────────────────────────
@@ -1156,7 +900,7 @@ print('');
 print('=== PA vs DONOR COVARIATE STATISTICS (@ ' + DIAGNOSTIC_SCALE_M + ' m, indicative) ===');
 CONTINUOUS_BANDS.forEach(function (b) {
   print('  PA  » ' + b, covStats(b, projectValidMask, projectGeom));
-  print('  DON » ' + b, covStats(b, donorValidMask,   donorExportGeom));
+  print('  DON » ' + b, covStats(b, donorValidMask,   hostGeom));
 });
 
 
@@ -1183,62 +927,6 @@ print('Donor raster bands:', donorRaster.bandNames());
 
 
 // ────────────────────────────────────────────────────────────
-// 10. EXPORT BOUNDARY SHAPEFILES
-// ────────────────────────────────────────────────────────────
-
-var projectBoundaryFc = projectFc.map(function(f) {
-  return ee.Feature(f.geometry(), {
-    name: 'project', typ: 'PA', runid: RUN_ID, t0: T0_YEAR
-  });
-}).map(addAreaHa);
-
-var donorPoolBoundaryFc = ee.FeatureCollection([
-  ee.Feature(donorExportGeom, {
-    name: 'donorpool', typ: 'DON_DOM', runid: RUN_ID, t0: T0_YEAR,
-    buf_km: MAX_DISTANCE_FROM_PROJECT_KM,
-    excl: LMZ_ASSET !== '' ? 'LMZ' : 'provisional_' + CONTROL_EXCLUSION_KM + 'km',
-    fnf_filter: 'applied_in_python_FNF18_fullBuffer',
-    eligible_filter: 'applied_in_python_Eligible_FNF_fullBuffer'
-  })
-]).map(addAreaHa);
-
-Export.table.toDrive({
-  collection: projectBoundaryFc,
-  description: 'STARR_project_area_boundary_' + RUN_ID,
-  folder: EXPORT_FOLDER,
-  fileNamePrefix: 'project_area_boundary_' + RUN_ID,
-  fileFormat: 'SHP'
-});
-
-// Outer limit only, exclusions NOT removed. With script 1 use donor_area_<RUN_ID>.shp instead.
-if (HOST_REGION_ASSET === '') Export.table.toDrive({
-  collection: donorPoolBoundaryFc,
-  description: 'STARR_donor_pool_boundary_' + RUN_ID,
-  folder: EXPORT_FOLDER,
-  fileNamePrefix: 'donor_pool_boundary_' + RUN_ID,
-  fileFormat: 'SHP'
-});
-
-if (HEAVY_GEE_AUDITS) {
-Export.table.toDrive({
-  collection: maskToPolygonFc(projectValidMask, projectGeom, 'PA_VALID', SCALE_M),
-  description: 'STARR_project_valid_area_' + RUN_ID,
-  folder: EXPORT_FOLDER,
-  fileNamePrefix: 'project_valid_area_' + RUN_ID,
-  fileFormat: 'SHP'
-});
-
-Export.table.toDrive({
-  collection: maskToPolygonFc(donorValidMask, donorExportGeom, 'DON_VALID', SCALE_M),
-  description: 'STARR_donor_valid_area_pre_python_filter_' + RUN_ID,
-  folder: EXPORT_FOLDER,
-  fileNamePrefix: 'donor_valid_area_pre_python_' + RUN_ID,
-  fileFormat: 'SHP'
-});
-}
-
-
-// ────────────────────────────────────────────────────────────
 // 11. EXPORT COVARIATE RASTERS
 // ────────────────────────────────────────────────────────────
 
@@ -1262,22 +950,12 @@ Export.image.toDrive({
   description: 'STARR_donor_covariates_raster_' + RUN_ID,
   folder: EXPORT_FOLDER,
   fileNamePrefix: 'covariates_donor_' + RUN_ID,
-  region: donorExportGeom,
+  region: hostGeom,
   crs: EXPORT_CRS, crsTransform: EXPORT_GRID, maxPixels: 1e13,
   fileFormat: 'GeoTIFF',
   formatOptions: { cloudOptimized: true, noData: NODATA }
 });
 
-if (EXCLUSION_ASSET === '') Export.image.toDrive({
-  image: exclusionCode,
-  description: 'STARR_donor_exclusion_map_' + RUN_ID,
-  folder: EXPORT_FOLDER,
-  fileNamePrefix: 'exclusion_map_' + RUN_ID,
-  region: rawDonorSearchGeom,
-  crs: EXPORT_CRS, crsTransform: EXPORT_GRID, maxPixels: 1e13,
-  fileFormat: 'GeoTIFF',
-  formatOptions: { cloudOptimized: true }
-});
 
 
 // ────────────────────────────────────────────────────────────
@@ -1289,53 +967,19 @@ function areaRow(group, step, maskImg, geom) {
   return { group: group, step: step, area_ha: areaHa(maskImg, geom, AUDIT_SCALE_M) };
 }
 function areaRows(group, geom, finalMask) {
-  var all = ee.Image(1).clip(geom);
+  var all = group === 'donor_pool' ? donorArea : projectArea;
   return [areaRow(group, 'total', all, geom)]
     .concat(VALIDITY_CHECKS.map(function (c) {
-      return areaRow(group, 'valid: ' + c.name, c.mask.clip(geom), geom);
+      return areaRow(group, 'valid: ' + c.name, all.and(c.mask), geom);
     }))
     .concat([
-      areaRow(group, 'valid: not permanent water', permanentWaterMask.not().clip(geom), geom),
+      areaRow(group, 'valid: not permanent water', all.and(permanentWaterMask.not()), geom),
       areaRow(group, 'exported', finalMask, geom)
     ]);
 }
 var areaTable = tableFc(
   areaRows('activity_area', projectGeom, projectValidMask)
-    .concat(areaRows('donor_pool', donorExportGeom, donorValidMask))
-    .concat([areaRow('donor_pool', 'valid before exclusions', donorBeforeExclusions, donorExportGeom)])
-    .concat(EXCLUSIONS.map(function (e) {
-      return areaRow('donor_pool', 'excluded: ' + e.name,
-                     donorBeforeExclusions.and(e.mask), donorExportGeom);
-    })));
-
-// (b) Effect of the exclusions on the covariate balance (§7.3.4.8), before matching.
-function groupStats(maskImg, geom) {
-  return covStackCore.select(CONTINUOUS_BANDS).updateMask(maskImg).reduceRegion({
-    reducer: ee.Reducer.mean().combine({ reducer2: ee.Reducer.stdDev(), sharedInputs: true }),
-    geometry: geom, crs: EXPORT_CRS, scale: AUDIT_SCALE_M, maxPixels: 1e13, tileScale: 8
-  });
-}
-var statsPa     = groupStats(projectValidMask, projectGeom);
-var statsBefore = groupStats(donorBeforeExclusions, donorExportGeom);
-var statsAfter  = groupStats(donorValidMask, donorExportGeom);
-function smd(a, b, band) {
-  var sd = ee.Number(a.get(band + '_stdDev')).pow(2)
-    .add(ee.Number(b.get(band + '_stdDev')).pow(2)).divide(2).sqrt();
-  return ee.Number(a.get(band + '_mean')).subtract(b.get(band + '_mean')).abs().divide(sd);
-}
-var balanceTable = tableFc(CONTINUOUS_BANDS.map(function (b) {
-  return {
-    covariate: b,
-    activity_mean:         statsPa.get(b + '_mean'),
-    activity_sd:           statsPa.get(b + '_stdDev'),
-    donor_mean_before:     statsBefore.get(b + '_mean'),
-    donor_sd_before:       statsBefore.get(b + '_stdDev'),
-    donor_mean_after:      statsAfter.get(b + '_mean'),
-    donor_sd_after:        statsAfter.get(b + '_stdDev'),
-    smd_before_exclusions: smd(statsPa, statsBefore, b),
-    smd_after_exclusions:  smd(statsPa, statsAfter, b)
-  };
-}));
+    .concat(areaRows('donor_pool', hostGeom, donorValidMask)));
 
 // (c) Data sources (A1.4.1).
 var LANDSAT_SOURCE = (USE_L9 ? 'LANDSAT/LC08 + LC09 /C02/T1_L2' : 'LANDSAT/LC08/C02/T1_L2') +
@@ -1399,13 +1043,9 @@ if (woodyClass !== null) sourceRows.push(WOODY_SOURCE === 'glc_chm'
           '): check local accuracy with high-resolution imagery or field data') + ' (§7.3.4.6)')
   : source('woody_class', 'exact', 'to be completed', WOODY_CLASS_ASSET, 'to be completed',
       'to be completed', 'Class codes of the source map', 'to be completed'));
-EXCLUSIONS.forEach(function (e) {
-  sourceRows.push(source('exclusion: ' + e.name, 'donor mask', 'see dataset', e.assets.join(' ; '),
-    'version of the export date', 'vector', 'Painted on the 30 m grid',
-    e.name === 'protected_areas' ? 'Commercial use needs written permission from UNEP-WCMC'
-    : e.name === 'outside_precip_band' ? 'Activity Area range ± ' + DONOR_PRECIP_MARGIN_MM + ' mm/yr'
-                                 : 'Check completeness locally'));
-});
+sourceRows.push(source('donor pool', 'donor mask', 'project', DONOR_ASSET, 'T0 map of ' + S.LULC_T0_YEAR,
+  SCALE_M + ' m', 'Host region (' + S.HOST_BUFFER_KM + ' km, ecoregion, country) minus forest (value 1) of ' +
+  [].concat(S.LULC_T0_ASSET).join(' + '), 'Report the accuracy of the T0 map'));
 
 // (d) Run parameters and missing inputs, to keep with the pre-registration (A1.2.1).
 var PARAMETERS = {
@@ -1413,10 +1053,10 @@ var PARAMETERS = {
   MATCH_YEARS: MATCH_YEARS, MIN_VALID_YEARS: MIN_VALID_YEARS, PRETREND_YEARS: PRETREND_YEARS,
   PRETREND_STEP_YEARS: PRETREND_STEP_YEARS, MIN_VALID_PERIODS: MIN_VALID_PERIODS, NDVI_SEASON: NDVI_SEASON,
   NDVI_COMPOSITE_STAT: NDVI_COMPOSITE_STAT, USE_L9: USE_L9, CLOUD_COVER_MAX: CLOUD_COVER_MAX,
-  COUNTRY_NAME: COUNTRY_NAME, CLIP_TO_COUNTRY: CLIP_TO_COUNTRY,
+  COUNTRY_NAME: COUNTRY_NAME, HOST_BUFFER_KM: S.HOST_BUFFER_KM,
   ECOREGION_NAMES: ECOREGION_NAMES.join(', '),
-  MAX_DISTANCE_FROM_PROJECT_KM: MAX_DISTANCE_FROM_PROJECT_KM,
-  LMZ_ASSET: LMZ_ASSET !== '' ? LMZ_ASSET : 'missing, provisional ' + CONTROL_EXCLUSION_KM + ' km',
+  DONOR_ASSET: DONOR_ASSET, LULC_T0_ASSET: [].concat(S.LULC_T0_ASSET).join(' + '),
+  LULC_T0_YEAR: S.LULC_T0_YEAR, LULC_T0_TYPE: S.LULC_T0_TYPE,
   TENURE_ASSET: TENURE_ASSET !== '' ? TENURE_ASSET : 'missing',
   TENURE_DECLARED_UNIFORM: TENURE_DECLARED_UNIFORM || 'not declared',
   INCLUDE_SOC: INCLUDE_SOC, CHM_SOURCE: CHM_PRECOMPUTED_ASSET || CHM_SOURCE,
@@ -1424,9 +1064,7 @@ var PARAMETERS = {
   WORLDCOVER_MIXED_SHARE: WORLDCOVER_MIXED_SHARE, CHM_ASSET: CHM_ASSET,
   ALLOW_POST_START_STRATUM: ALLOW_POST_START_STRATUM,
   CHM_BREAKS_M: CHM_BREAKS_M.join(', '),
-  DONOR_EXCLUSION_NONE_FOUND: DONOR_EXCLUSION_NONE_FOUND.join(', ') || 'none declared',
-  DONOR_PRECIP_MARGIN_MM: String(DONOR_PRECIP_MARGIN_MM),
-  EXCLUSION_MAP_LEGEND: exclusionLegend, EXPORT_CRS: EXPORT_CRS, SCALE_M: SCALE_M, NODATA: NODATA
+  EXCLUSIONS: 'applied in Step 01 (dissolved shapefiles)', EXPORT_CRS: EXPORT_CRS, SCALE_M: SCALE_M, NODATA: NODATA
 };
 // (e) Post-start stratum contamination check (only with ALLOW_POST_START_STRATUM).
 // Mean change of dry-season NDVI (May-Sep) from the last pre-start year to CHM_LATEST_YEAR,
@@ -1435,7 +1073,7 @@ var PARAMETERS = {
 var contaminationRows = null;
 if (ALLOW_POST_START_STRATUM && woodyClass !== null && CHM_LATEST_YEAR >= START_YMD[0]) {
   var dryNDVI = function (y) {
-    return compositeOrEmpty(l89Collection(isoDate(y, 5, 1), isoDate(y, 10, 1), rawDonorSearchGeom));
+    return compositeOrEmpty(l89Collection(isoDate(y, 5, 1), isoDate(y, 10, 1), hostGeom));
   };
   var dNdvi = dryNDVI(CHM_LATEST_YEAR).subtract(dryNDVI(START_YMD[0] - 1)).rename('dNDVI');
   var byStratum = function (mask, geom, group) {
@@ -1452,12 +1090,11 @@ if (ALLOW_POST_START_STRATUM && woodyClass !== null && CHM_LATEST_YEAR >= START_
     }));
   };
   contaminationRows = byStratum(projectValidMask, projectGeom, 'activity')
-    .merge(byStratum(donorValidMask, donorExportGeom, 'donor'));
+    .merge(byStratum(donorValidMask, hostGeom, 'donor'));
 }
 
 if (!HEAVY_GEE_AUDITS) {
-  print('HEAVY_GEE_AUDITS = false: no console diagnostics, valid-area polygons or audit_areas_/' +
-        'audit_balance_ tables from GEE (cost). Area losses and SMD are reported by Steps 01-02.');
+  print('HEAVY_GEE_AUDITS = false: area losses and SMD are reported by Steps 01-02.');
 }
 PARAMETERS.HEAVY_GEE_AUDITS = HEAVY_GEE_AUDITS;
 var parameterRows = Object.keys(PARAMETERS).map(function (key) {
@@ -1467,10 +1104,7 @@ var parameterRows = Object.keys(PARAMETERS).map(function (key) {
 }));
 
 (HEAVY_GEE_AUDITS ? [
-  { prefix: 'audit_areas_',        fc: areaTable,           cols: ['group', 'step', 'area_ha'] },
-  { prefix: 'audit_balance_',      fc: balanceTable,
-    cols: ['covariate', 'activity_mean', 'activity_sd', 'donor_mean_before', 'donor_sd_before',
-           'donor_mean_after', 'donor_sd_after', 'smd_before_exclusions', 'smd_after_exclusions'] }
+  { prefix: 'audit_areas_',        fc: areaTable,           cols: ['group', 'step', 'area_ha'] }
 ] : []).concat([
   { prefix: 'data_sources_',       fc: tableFc(sourceRows),
     cols: ['band', 'use', 'provider', 'dataset', 'period', 'native_resolution', 'processing',
@@ -1493,12 +1127,9 @@ var parameterRows = Object.keys(PARAMETERS).map(function (key) {
 print('');
 print('=== Export tasks created ===');
 print('Raster project  :', 'covariates_project_' + RUN_ID);
-print('Raster donor    :', 'covariates_donor_' + RUN_ID,
-      '(all pixels with valid covariates, without forest filter)');
-print('');
-print('After the download, Step 01 Python applies:');
-print('  FNF18_fullBuffer.shp       -> excludes forest areas at T0 from donor and PA');
-print('  Eligible_FNF_fullBuffer.shp -> keeps only eligible donor areas');
+print('Raster donor    :', 'covariates_donor_' + RUN_ID, '(final donor pool)');
+print('Next: open the Colab notebook or the ArcGIS tool, load the two rasters and the dissolved');
+print('exclusion shapefiles (donor and Activity Area).');
 print('');
 print(GAPS.length === 0
   ? '=== No missing input for STARR v1.0 ==='
@@ -1513,23 +1144,20 @@ GAPS.forEach(function (g, i) { print((i + 1) + '. ' + g); });
 if (MAP_PREVIEW) {
   Map.centerObject(projectFc, 10);
   Map.addLayer(projectFc,               { color: 'red'    }, 'PA AOI', true);
-  Map.addLayer(fcFromGeom(donorExportGeom), { color: '00ffff' }, 'Donor export geom', false);
-  Map.addLayer(fcFromGeom(projectExclusionGeom), { color: 'ff9900' },
-    LMZ_ASSET !== '' ? 'PA + Leakage Monitoring Zone' : 'Provisional exclusion ' + CONTROL_EXCLUSION_KM + ' km', false);
-  Map.addLayer(donorExclusionMask.selfMask().clip(donorExportGeom), { palette: ['cc00cc'] }, 'Donor exclusions', false);
+  Map.addLayer(donorArea.selfMask(), { palette: ['00ffff'] }, 'Final donor pool', false);
   if (woodyClass !== null) {
     Map.addLayer(woodyClass.randomVisualizer(), {}, 'Woody stratum (' + LANDCOVER_LABEL + ' x CHM)', false);
   }
   Map.addLayer(permanentWaterMask.selfMask(), { palette: ['0000ff'] }, 'Permanent water', false);
-  Map.addLayer(ndviAnnualValidCount.clip(rawDonorSearchGeom), {
+  Map.addLayer(ndviAnnualValidCount.clip(hostGeom), {
     min: 0, max: MATCH_YEARS, palette: ['red','orange','yellow','lime','green']
   }, 'NDVI valid years', true);
   Map.addLayer(validCovMask.selfMask(),    { palette: ['00aaff'] }, 'Valid covariates', false);
   Map.addLayer(projectValidMask.selfMask(), { palette: ['ff2200'] }, 'Project → export', true);
-  Map.addLayer(donorValidMask.selfMask(),   { palette: ['00aa00'] }, 'Donor → export (pre Python filter)', false);
+  Map.addLayer(donorValidMask.selfMask(),   { palette: ['00aa00'] }, 'Donor → export', false);
   Map.addLayer(ndviT0, { min: 0, max: 0.8, palette: ['brown','yellow','darkgreen'] }, 'NDVI T0', false);
 }
 
 // ============================================================
-// END v11
+// END v12
 // ============================================================

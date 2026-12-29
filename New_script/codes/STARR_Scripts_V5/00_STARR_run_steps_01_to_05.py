@@ -55,15 +55,13 @@ RUN_ID_BASE: str = ""   # e.g. "Idiofa_Lobi_2018_buf50km_excl5km_WRB2_v07_raster
 # Add all relevant paths; the first existing one is used as the output base.
 BASE_DIR: str = ""  # e.g. "/path/to/my/data"
 
-# Optional shapefiles for the spatial filter (set to None to disable).
-FNF_SHAPEFILE:      str | None = None  # e.g. "/path/to/FNF18_fullBuffer.shp"
-ELIGIBLE_SHAPEFILE: str | None = None  # e.g. "/path/to/Eligible_FNF_fullBuffer.shp"
-
-# Eligibility toggle on the donor. GS does not require eligibility over the ENTIRE
-# area of the donor pool; we apply it for conservativeness.
-#   True  → apply the Eligible_FNF filter to the donor (conservative, default).
-#   False → the donor uses the entire non-forest area (GS minimum).
-USE_ELIGIBILITY: bool = True
+# Polygon shapefiles of the land to REMOVE (one path, or a list dissolved together).
+#   DONOR_EXCLUSIONS: Leakage Monitoring Zone, protected areas, mining, other projects...
+#   PA_EXCLUSIONS:    pre-existing woody vegetation, roads, settlements, areas not planted...
+DONOR_EXCLUSIONS: str | list | None = None   # e.g. "/path/to/donor_exclusions.shp"
+PA_EXCLUSIONS:    str | list | None = None   # e.g. "/path/to/pa_exclusions.shp"
+# Optional: the donor keeps only the land INSIDE this layer.
+ELIGIBLE_SHAPEFILE: str | None = None        # e.g. "/path/to/Eligible_FNF_fullBuffer.shp"
 
 # ══════════════════════════════════════════════════════════════════════
 
@@ -143,9 +141,9 @@ def main(run_step_05: bool = True,
          donor_extent_km: float | str = DONOR_EXTENT_KM,
          run_id_base: str = RUN_ID_BASE,
          base_dir: str = BASE_DIR,
-         fnf_shapefile: str | None = FNF_SHAPEFILE,
+         donor_exclusions: str | list | None = DONOR_EXCLUSIONS,
+         pa_exclusions: str | list | None = PA_EXCLUSIONS,
          eligible_shapefile: str | None = ELIGIBLE_SHAPEFILE,
-         use_eligibility: bool = USE_ELIGIBILITY,
          outputs_dirname: str | None = None) -> dict:
     """
     Runs the complete STARR pipeline with the chosen donor extent.
@@ -160,14 +158,10 @@ def main(run_step_05: bool = True,
         Base run identifier (GEE TIF prefix). Default = RUN_ID_BASE.
     base_dir : str
         Root directory where the TIFs are located. Default = BASE_DIR.
-    fnf_shapefile : str | None
-        FNF18 shapefile path. None = filter disabled.
+    donor_exclusions, pa_exclusions : str | list | None
+        Polygon shapefiles of the land to remove from the donor pool / the Activity Area.
     eligible_shapefile : str | None
-        Eligible_FNF shapefile path. None = filter disabled.
-    use_eligibility : bool
-        If True (default) applies the Eligible_FNF filter to the donor
-        (conservative). If False the donor uses the entire non-forest area
-        (GS does not require eligibility over the whole donor pool).
+        Optional: the donor keeps only the land inside this layer.
 
     Returns
     -----------
@@ -195,9 +189,9 @@ def main(run_step_05: bool = True,
         base_dirs=_base_dirs,
         donor_extent_km=donor_extent_km,
         run_id_base=run_id_base,
-        fnf_shapefile=fnf_shapefile,
+        donor_exclusions=donor_exclusions,
+        pa_exclusions=pa_exclusions,
         eligible_shapefile=eligible_shapefile,
-        use_eligibility=use_eligibility,
     ))
     timer.add_rows("01_extract", project_rows=int(len(proj_df)), donor_rows=int(len(donor_df)))
     run_root = Path(out01).parent
@@ -251,6 +245,7 @@ def main(run_step_05: bool = True,
         "donor_extent_km":       _ext,
         "run_id":                meta.get("run_id", ""),
         "donor_n":               int(meta.get("donor_n", 0)),
+        "donor_exclusions_applied": meta.get("donor_exclusions_applied"),
         "project_n":             int(meta.get("project_n", 0)),
         "ratio_donor_project":   meta.get("ratio_donor_project", None),
         "ratio_donor_project_area": meta.get("ratio_donor_project_area", None),
