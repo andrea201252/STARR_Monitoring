@@ -19,9 +19,9 @@
 //   5-year NDVI slope                                  NDVI_slope_5yr   diagnostic only, NOT in the PS
 //   Land cover x canopy-height stratum (WorldCover     woody_class      exact (stratification only)
 //     2021, or GLC_FCS30D for starts up to 2021,       landcover_fine, chm_mean_m: audit only
-//     x Meta/WRI 1 m CHM height class)
-//   Additional (OFF by default since v11): soil carbon, distance to roads
-//                                                      SOC_g_kg, dist_roads_km   SMD
+//     x canopy-height class, GLAD 30 m by default)
+//   Additional (OFF by default since v11): soil carbon     SOC_g_kg   SMD
+//   Distance to roads: REMOVED (Andrea, 2026-12-29)
 //
 // NEW IN v11 (thread "Rivedere la pipeline e testarla su dati reali", 2026-12-28):
 //   - Pre-trend test over PRETREND_YEARS = 10 pre-start years, one 2-year composite every
@@ -29,13 +29,15 @@
 //     except through NDVI_t0 and the Table 11 5-year mean, so the test is no longer circular.
 //   - NDVI_slope_5yr stays as an audit band but is no longer a propensity-score covariate.
 //   - Dynamic World removed (Andrea: not accurate enough for African landscapes). Woody
-//     stratum = land-cover group x Meta/WRI canopy-height class. Land cover = the project's
+//     stratum = land-cover group x canopy-height class (CHM_SOURCE, GLAD 30 m default). Land cover = the project's
 //     own supervised LULC classification of the year before the start (default); global maps
 //     (WorldCover 2021, or GLC_FCS30D for starts up to 2021) only for tests. The CHM is used only
 //     to stratify, never as a continuous covariate.
 //   - Precipitation is checked through SMD < 0.1 only (Table 11); the optional donor cut
 //     DONOR_PRECIP_MARGIN_MM is off by default.
-//   - SOC and distance to roads OFF by default (not in Table 11); TENURE_DECLARED_UNIFORM for
+//   - Canopy height from GLAD 30 m by default (CHM_SOURCE): Meta 1 m aggregated on the fly
+//     cost ~10^5 EECU-s on a 9,000 km2 buffer.
+//   - SOC OFF by default, distance to roads removed (not in Table 11); TENURE_DECLARED_UNIFORM for
 //     host regions with one documented regime and no tenure layer.
 //   - Landsat 9 on, scene cloud filter 70% (pixel QA masks the clouds), QA cirrus and
 //     dilated-cloud bits masked.
@@ -47,7 +49,6 @@
 //   - Donor exclusions by category, exported as a map and with their effect on the
 //     donor pool and on the covariate balance (§7.3.4.8, A1.4.3)
 //   - Data-source table and run parameters exported as CSV (A1.4.1)
-//   - dist_roads_km: roads outside the donor search zone now count
 //   - Fixed 30 m grid and explicit nodata value in the exported rasters (A1.1.2)
 //   - The console ends with the list of inputs that are still missing
 // ============================================================
@@ -125,7 +126,7 @@ var TENURE_DECLARED_UNIFORM = '';   // e.g. 'Communal (customary)'; '' = not dec
 //      5 grassland (130)                   6 sparse vegetation (140, 150, 152, 153)
 //      7 wetland (181-187)                 8 bare (200, 201, 202)
 //      dropped: impervious (190), water (210), ice (220), fill (0, 250)
-//    Canopy height = Meta/WRI 1 m CHM, mean over the 30 m pixel, used ONLY for this
+//    Canopy height = CHM_SOURCE (GLAD 30 m default; see the cost note there), used ONLY for this
 //    stratification (Andrea, 2026-12-28), never as a continuous covariate.
 //    Dynamic World is not used (Andrea: not accurate enough for African landscapes).
 // 'asset' = locally validated map: integer classes in the first band of WOODY_CLASS_ASSET,
@@ -171,10 +172,28 @@ var GLC_GROUPS = [
   { group: 7, codes: [181, 182, 183, 184, 185, 186, 187] },
   { group: 8, codes: [200, 201, 202] }
 ];
-// Meta/WRI 1 m canopy height (Tolan et al. 2024). Imagery 2009-2020, mostly 2018-2020.
-var CHM_ASSET          = 'projects/sat-io/open-datasets/facebook/meta-canopy-height';
-var CHM_LATEST_YEAR    = 2020;
-var CHM_BREAKS_M       = [2, 5];                   // PROPOSAL: fix in the pre-registration.
+// Canopy height used ONLY for the height class of the stratum. COST: the stratum is computed
+// on every 30 m pixel of the donor search zone, so the CHM resolution drives the bill.
+//   'glad' (DEFAULT): GLAD Landsat-GEDI forest height 2019, native 30 m (Potapov et al. 2021),
+//          no resampling -> cheap. Trees >= 3 m; lower vegetation reads ~0, so the first break is 3 m.
+//   'eth'  : ETH 10 m canopy height 2020 (Lang et al. 2023), 9 px per 30 m pixel -> moderate.
+//   'meta' : Meta/WRI 1 m (Tolan et al. 2024), ~900 px per 30 m pixel -> VERY expensive on a
+//          large buffer (hundreds of thousands of EECU-s). Use only via CHM_PRECOMPUTED_ASSET.
+// CHM_PRECOMPUTED_ASSET: a 30 m height image already exported once (any source); if set, it is
+// used as is and no CHM is computed here.
+var CHM_SOURCE            = 'glad';               // 'glad' | 'eth' | 'meta'
+var CHM_PRECOMPUTED_ASSET = '';
+var CHM_SOURCES = {
+  glad: { asset: 'projects/sat-io/open-datasets/GLAD/GEDI_V27', year: 2019, native_m: 30,
+          label: 'GLAD forest height 2019 (Landsat-GEDI, 30 m)', breaks: [3, 5] },
+  eth:  { asset: 'users/nlang/ETH_GlobalCanopyHeight_2020_10m_v1', year: 2020, native_m: 10,
+          label: 'ETH canopy height 2020 (10 m)', breaks: [2, 5] },
+  meta: { asset: 'projects/sat-io/open-datasets/facebook/meta-canopy-height', year: 2020, native_m: 1,
+          label: 'Meta/WRI canopy height (1 m, imagery mostly 2018-2020)', breaks: [2, 5] }
+};
+var CHM_ASSET          = CHM_PRECOMPUTED_ASSET !== '' ? CHM_PRECOMPUTED_ASSET : CHM_SOURCES[CHM_SOURCE].asset;
+var CHM_LATEST_YEAR    = CHM_SOURCES[CHM_SOURCE].year;
+var CHM_BREAKS_M       = CHM_SOURCES[CHM_SOURCE].breaks;   // PROPOSAL: fix in the pre-registration.
 // Use the CHM even when its imagery is NOT older than the start date (e.g. Idiofa, start
 // 2018, imagery up to 2020). A1.3.1 asks for pre-start covariates: this is a DEVIATION to
 // justify in the PDD. The export then adds a contamination check (dry-season NDVI change
@@ -185,7 +204,6 @@ var ALLOW_POST_START_STRATUM = false;
 // SOC: image in t/ha (band keeps the name SOC_g_kg because the Python steps look for it).
 var INCLUDE_SOC           = false;
 var SOC_ASSET             = '';
-var INCLUDE_ROAD_DISTANCE = false;
 
 // ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
 // Leakage Monitoring Zone: risk-based polygon delineated under Section 10.4.7-10.4.9
@@ -227,8 +245,6 @@ var DONOR_PRECIP_MARGIN_MM = null;
 
 var WATER_OCCURRENCE_THRESHOLD = 60;
 
-var ROAD_ASSET             = 'projects/sat-io/open-datasets/GRIP4/Africa';
-var ROAD_DISTANCE_SEARCH_M = 50000;
 
 // Scene-level filter only: clouds are masked per pixel with QA_PIXEL. 10% left too few
 // scenes in the rainy season.
@@ -631,20 +647,6 @@ var ecoregion = ee.Image(0).float()
   .selfMask()
   .rename('ecoregion').toFloat().clip(rawDonorSearchGeom);
 
-var roads = ee.FeatureCollection(ROAD_ASSET)
-  .filterBounds(rawDonorSearchGeom.buffer(ROAD_DISTANCE_SEARCH_M, ee.ErrorMargin(100)));
-
-// The roads are NOT clipped before the distance: a road just outside the donor search
-// zone is still the nearest road. Pixels → metres with the true pixel size, so the value
-// is right at any scale (diagnostics included).
-var distRoads = ee.Image(0).byte()
-  .paint(roads, 1)
-  .fastDistanceTransform(Math.ceil(ROAD_DISTANCE_SEARCH_M / SCALE_M))
-  .sqrt()
-  .multiply(ee.Image.pixelArea().sqrt())
-  .min(ROAD_DISTANCE_SEARCH_M)
-  .divide(1000)
-  .rename('dist_roads_km').toFloat().clip(rawDonorSearchGeom);
 
 
 // ────────────────────────────────────────────────────────────
@@ -759,17 +761,34 @@ if (WOODY_SOURCE === 'glc_chm') {
       lcGroup = groupImage(landcoverFine, GLC_GROUPS);
       lcGroup = lcGroup.updateMask(lcGroup.gt(0));
     }
-    // Meta/WRI 1 m CHM: mean height in the 30 m pixel.
-    var chmCol = ee.ImageCollection(CHM_ASSET);
-    chmMean = chmCol.filterBounds(rawDonorSearchGeom).mosaic()
-      .setDefaultProjection(chmCol.first().projection())
-      .reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 1500, bestEffort: true })
-      .reproject(GRID_30)
-      .rename('chm_mean_m').toFloat();
+    // Canopy height on the 30 m grid (see CHM_SOURCE for the cost of each option).
+    if (CHM_PRECOMPUTED_ASSET !== '') {
+      chmMean = ee.Image(CHM_PRECOMPUTED_ASSET).select([0]);
+    } else if (CHM_SOURCE === 'glad') {
+      // Native 30 m: nearest-neighbour onto the export grid, no aggregation.
+      chmMean = ee.Image(CHM_ASSET).select([0]);
+      chmMean = chmMean.updateMask(chmMean.lte(60));            // > 60 = no data / water codes
+    } else if (CHM_SOURCE === 'eth') {
+      var eth = ee.Image(CHM_ASSET).select([0]);
+      chmMean = eth.reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 16 }).reproject(GRID_30);
+    } else if (CHM_SOURCE === 'meta') {
+      gap('CHM_SOURCE = meta: 1 m canopy height aggregated on the fly over the whole buffer is very ' +
+          'expensive. Export it once to a 30 m asset and set CHM_PRECOMPUTED_ASSET.');
+      var chmCol = ee.ImageCollection(CHM_ASSET);
+      chmMean = chmCol.filterBounds(rawDonorSearchGeom).mosaic()
+        .setDefaultProjection(chmCol.first().projection())
+        .reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 1500, bestEffort: true })
+        .reproject(GRID_30);
+    } else {
+      throw new Error("CHM_SOURCE must be 'glad', 'eth' or 'meta'.");
+    }
+    chmMean = chmMean.rename('chm_mean_m').toFloat();
     var hClass = ee.Image(1).where(chmMean.gte(CHM_BREAKS_M[0]), 2)
       .where(chmMean.gte(CHM_BREAKS_M[1]), 3);
     woodyClass = lcGroup.multiply(10).add(hClass).updateMask(chmMean.mask());
-    print('Land cover: ' + LANDCOVER_LABEL + ' | CHM: Meta/WRI 1 m, classes at', CHM_BREAKS_M, 'm');
+    print('Land cover: ' + LANDCOVER_LABEL + ' | CHM: ' +
+          (CHM_PRECOMPUTED_ASSET !== '' ? CHM_PRECOMPUTED_ASSET : CHM_SOURCES[CHM_SOURCE].label) +
+          ', classes at', CHM_BREAKS_M, 'm');
   }
 } else if (WOODY_SOURCE === 'asset') {
   if (WOODY_CLASS_ASSET === '') throw new Error('WOODY_SOURCE = "asset" needs WOODY_CLASS_ASSET.');
@@ -857,8 +876,7 @@ var covStackCore = ndviT0
 
   .addBands(ndviAnnualValidCount)
   .addBands(pixelAreaHa);
-[soc, tenure, woodyClass, landcoverFine, chmMean,
- INCLUDE_ROAD_DISTANCE ? distRoads : null].forEach(function (img) {
+[soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
   if (img !== null) covStackCore = covStackCore.addBands(img);
 });
 covStackCore = covStackCore.clip(rawDonorSearchGeom).toFloat();
@@ -866,7 +884,6 @@ covStackCore = covStackCore.clip(rawDonorSearchGeom).toFloat();
 // Continuous covariates (SMD in Step 02): used for the statistics below.
 // NDVI_slope_5yr is not here: it is no longer a matching covariate (v11).
 var CONTINUOUS_BANDS = ['NDVI_t0', 'elevation', 'slope_deg', 'precip_mm_yr'];
-if (INCLUDE_ROAD_DISTANCE) CONTINUOUS_BANDS.push('dist_roads_km');
 if (soc !== null)          CONTINUOUS_BANDS.push('SOC_g_kg');
 
 print('Covariate bands:', covStackCore.bandNames());
@@ -1252,10 +1269,6 @@ var sourceRows = ndviYears.map(function (n) {
   source('permanent water mask', 'mask', 'EC JRC', 'JRC/GSW1_4/GlobalSurfaceWater', '1984-2021',
     '30 m', 'occurrence >= ' + WATER_OCCURRENCE_THRESHOLD + '%', 'None recorded')
 ]);
-if (INCLUDE_ROAD_DISTANCE) sourceRows.push(source('dist_roads_km', 'continuous', 'GLOBIO / PBL',
-  ROAD_ASSET, 'published 2018', 'vector',
-  'Distance to the nearest road, capped at ' + (ROAD_DISTANCE_SEARCH_M / 1000) + ' km',
-  'Local tracks are often missing'));
 if (soc !== null) sourceRows.push(source('SOC_g_kg', 'continuous', 'to be completed',
   SOC_ASSET !== '' ? SOC_ASSET : 'SOC image of the GEE Imports: record its asset id',
   'to be completed', 'to be completed', 'Values <= 0 masked', 'Unit is t/ha despite the band name'));
@@ -1296,7 +1309,7 @@ var PARAMETERS = {
   LMZ_ASSET: LMZ_ASSET !== '' ? LMZ_ASSET : 'missing, provisional ' + CONTROL_EXCLUSION_KM + ' km',
   TENURE_ASSET: TENURE_ASSET !== '' ? TENURE_ASSET : 'missing',
   TENURE_DECLARED_UNIFORM: TENURE_DECLARED_UNIFORM || 'not declared',
-  INCLUDE_SOC: INCLUDE_SOC, INCLUDE_ROAD_DISTANCE: INCLUDE_ROAD_DISTANCE,
+  INCLUDE_SOC: INCLUDE_SOC, CHM_SOURCE: CHM_PRECOMPUTED_ASSET || CHM_SOURCE,
   WOODY_SOURCE: WOODY_SOURCE, LANDCOVER_SOURCE: LANDCOVER_SOURCE, LANDCOVER: LANDCOVER_LABEL,
   WORLDCOVER_MIXED_SHARE: WORLDCOVER_MIXED_SHARE, CHM_ASSET: CHM_ASSET,
   ALLOW_POST_START_STRATUM: ALLOW_POST_START_STRATUM,
@@ -1399,9 +1412,6 @@ if (MAP_PREVIEW) {
   Map.addLayer(projectValidMask.selfMask(), { palette: ['ff2200'] }, 'Project → export', true);
   Map.addLayer(donorValidMask.selfMask(),   { palette: ['00aa00'] }, 'Donor → export (pre Python filter)', false);
   Map.addLayer(ndviT0, { min: 0, max: 0.8, palette: ['brown','yellow','darkgreen'] }, 'NDVI T0', false);
-  if (INCLUDE_ROAD_DISTANCE) {
-    Map.addLayer(distRoads, { min: 0, max: 20, palette: ['red','yellow','blue'] }, 'Dist roads km', false);
-  }
 }
 
 // ============================================================
