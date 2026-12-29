@@ -259,7 +259,16 @@ var NODATA = -9999;
 var DIAGNOSTIC_SCALE_M = 1000;
 // Scale of the exported audit table.
 var AUDIT_SCALE_M = 100;
-var MAP_PREVIEW = true;
+// COST CONTROL. Every console print, polygon export or audit table that reads the covariate
+// stack makes Earth Engine recompute the whole stack (10 years of Landsat composites, the
+// stratum...) over the full donor zone: each one costs about as much as the raster export.
+// false (DEFAULT): only the two covariate rasters, the boundaries, the exclusion map and the
+// metadata tables (sources, parameters) are exported; area/balance audits are computed in
+// Python from the downloaded rasters. true: also the console diagnostics, the valid-area
+// polygons and the audit_areas_/audit_balance_ tables (several times the cost).
+var HEAVY_GEE_AUDITS = false;
+// Map layers are computed tile by tile while you look at them and are billed too.
+var MAP_PREVIEW = false;
 
 // ── NDVI compositing: SEASON + STATISTIC ──────────────────
 // Southern hemisphere (Mozambique). Choose the annual NDVI composite window:
@@ -274,6 +283,12 @@ var NDVI_COMPOSITE_STAT = 'median';    // 'median' | 'p90' | 'max'
 
 // Landsat 8 + 9 (L9 from 2021-10). Same sensor design and Collection 2 scaling.
 var USE_L9 = true;                     // false = only L8 | true = L8 + L9
+// Pre-2013 windows (e.g. Idiofa, start 2018, 10 pre-trend years back to 2008): Landsat 5 TM
+// and Landsat 7 ETM+ C2 L2, harmonised to OLI with Roy et al. (2016) OLS coefficients
+// (ETM+ -> OLI; TM treated as ETM+). Used only before LEGACY_LANDSAT_END, i.e. where L8 is
+// missing; Landsat 7 SLC-off stripes (since 2003-05-31) are filled by the multi-scene composite.
+var USE_LEGACY_LANDSAT = true;
+var LEGACY_LANDSAT_END = '2013-06-01';
 
 
 // ────────────────────────────────────────────────────────────
@@ -468,8 +483,33 @@ function prepL89(img) {
     .copyProperties(img, ['system:time_start']);
 }
 
-// Landsat collection. USE_L9=false → only L8 (request). true → L8 + L9.
+// Landsat 5/7 → NDVI on the OLI scale (Roy et al. 2016, Table 2, OLS ETM+ → OLI).
+function prepL57(img) {
+  img = maskL89_QA(img);                       // same QA_PIXEL / QA_RADSAT bits in C2 L2
+  var red = img.select('SR_B3').multiply(0.0000275).add(-0.2).multiply(0.9047).add(0.0061).rename('red');
+  var nir = img.select('SR_B4').multiply(0.0000275).add(-0.2).multiply(0.8462).add(0.0412).rename('nir');
+  var denom = nir.add(red);
+  return nir.subtract(red).divide(denom).rename('NDVI')
+    .updateMask(denom.abs().gt(1e-6)).toFloat()
+    .copyProperties(img, ['system:time_start']);
+}
+function legacyCollection(startDate, endDate, geom) {
+  var end = endDate < LEGACY_LANDSAT_END ? endDate : LEGACY_LANDSAT_END;
+  var out = ee.ImageCollection([]);
+  if (!USE_LEGACY_LANDSAT || startDate >= end) return out;
+  ['LANDSAT/LT05/C02/T1_L2', 'LANDSAT/LE07/C02/T1_L2'].forEach(function (id) {
+    out = out.merge(ee.ImageCollection(id).filterDate(startDate, end).filterBounds(geom)
+      .filter(ee.Filter.lte('CLOUD_COVER', CLOUD_COVER_MAX)).map(prepL57));
+  });
+  return out;
+}
+
+// Landsat collection. USE_L9=false → only L8 (request). true → L8 + L9. Plus L5/L7 before
+// LEGACY_LANDSAT_END when USE_LEGACY_LANDSAT.
 function l89Collection(startDate, endDate, geom) {
+  return l89Only(startDate, endDate, geom).merge(legacyCollection(startDate, endDate, geom));
+}
+function l89Only(startDate, endDate, geom) {
   var l8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
     .filterDate(startDate, endDate)
     .filterBounds(geom)
@@ -576,10 +616,14 @@ trendPeriods.forEach(function (p) {
   }
   print(p.band + ' [' + p.start + ' → ' + p.end + '):', n);
 });
-if (trendPeriods[0].start < '2013-03-18') {
+if (trendPeriods[0].start < '2013-03-18' && !USE_LEGACY_LANDSAT) {
   gap('Landsat 8 starts on 2013-03-18: the oldest pre-trend window (' + trendPeriods[0].start +
       ' → ' + trendPeriods[0].end + ') is incomplete. ' + PRETREND_YEARS +
-      ' pre-start years need harmonised Landsat 7 (not implemented yet).');
+      ' pre-start years need harmonised Landsat 5/7: set USE_LEGACY_LANDSAT = true.');
+}
+if (trendPeriods[0].start < LEGACY_LANDSAT_END && USE_LEGACY_LANDSAT) {
+  gap('Pre-2013 NDVI from Landsat 5/7 harmonised to OLI (Roy et al. 2016). Cross-sensor bias ' +
+      'affects Activity and Reference alike, but check the event study for a break at 2013.');
 }
 
 
@@ -987,6 +1031,7 @@ var projectValidMask = validCovMask.and(baseMaskProject)
   .clip(projectGeom).rename('project_valid_mask');
 
 
+if (HEAVY_GEE_AUDITS) {
 // ────────────────────────────────────────────────────────────
 // 8. DIAGNOSTICS — PROJECT
 // ────────────────────────────────────────────────────────────
@@ -1057,6 +1102,8 @@ CONTINUOUS_BANDS.forEach(function (b) {
 });
 
 
+}  // HEAVY_GEE_AUDITS (sections 8-8c)
+
 // ────────────────────────────────────────────────────────────
 // 9. FINAL RASTERS
 // ────────────────────────────────────────────────────────────
@@ -1113,6 +1160,7 @@ Export.table.toDrive({
   fileFormat: 'SHP'
 });
 
+if (HEAVY_GEE_AUDITS) {
 Export.table.toDrive({
   collection: maskToPolygonFc(projectValidMask, projectGeom, 'PA_VALID', SCALE_M),
   description: 'STARR_project_valid_area_' + RUN_ID,
@@ -1128,6 +1176,7 @@ Export.table.toDrive({
   fileNamePrefix: 'donor_valid_area_pre_python_' + RUN_ID,
   fileFormat: 'SHP'
 });
+}
 
 
 // ────────────────────────────────────────────────────────────
@@ -1230,7 +1279,8 @@ var balanceTable = tableFc(CONTINUOUS_BANDS.map(function (b) {
 }));
 
 // (c) Data sources (A1.4.1).
-var LANDSAT_SOURCE = USE_L9 ? 'LANDSAT/LC08 + LC09 /C02/T1_L2' : 'LANDSAT/LC08/C02/T1_L2';
+var LANDSAT_SOURCE = (USE_L9 ? 'LANDSAT/LC08 + LC09 /C02/T1_L2' : 'LANDSAT/LC08/C02/T1_L2') +
+  (USE_LEGACY_LANDSAT ? ' + LT05/LE07 C02 T1_L2 before ' + LEGACY_LANDSAT_END + ' (Roy et al. 2016)' : '');
 var NDVI_PROCESSING = NDVI_COMPOSITE_STAT + ' of the ' + NDVI_SEASON + ' window; scenes with ' +
   'CLOUD_COVER <= ' + CLOUD_COVER_MAX + '%; QA_PIXEL fill, dilated cloud, cirrus, cloud, shadow and saturated pixels masked';
 function source(band, use, provider, dataset, period, resolution, processing, limits) {
@@ -1346,22 +1396,28 @@ if (ALLOW_POST_START_STRATUM && woodyClass !== null && CHM_LATEST_YEAR >= START_
     .merge(byStratum(donorValidMask, donorExportGeom, 'donor'));
 }
 
+if (!HEAVY_GEE_AUDITS) {
+  print('HEAVY_GEE_AUDITS = false: no console diagnostics, valid-area polygons or audit_areas_/' +
+        'audit_balance_ tables from GEE (cost). Area losses and SMD are reported by Steps 01-02.');
+}
+PARAMETERS.HEAVY_GEE_AUDITS = HEAVY_GEE_AUDITS;
 var parameterRows = Object.keys(PARAMETERS).map(function (key) {
   return { type: 'parameter', name: key, value: String(PARAMETERS[key]) };
 }).concat(GAPS.map(function (g, i) {
   return { type: 'missing input', name: String(i + 1), value: g };
 }));
 
-[
+(HEAVY_GEE_AUDITS ? [
   { prefix: 'audit_areas_',        fc: areaTable,           cols: ['group', 'step', 'area_ha'] },
   { prefix: 'audit_balance_',      fc: balanceTable,
     cols: ['covariate', 'activity_mean', 'activity_sd', 'donor_mean_before', 'donor_sd_before',
-           'donor_mean_after', 'donor_sd_after', 'smd_before_exclusions', 'smd_after_exclusions'] },
+           'donor_mean_after', 'donor_sd_after', 'smd_before_exclusions', 'smd_after_exclusions'] }
+] : []).concat([
   { prefix: 'data_sources_',       fc: tableFc(sourceRows),
     cols: ['band', 'use', 'provider', 'dataset', 'period', 'native_resolution', 'processing',
            'limitations'] },
   { prefix: 'run_parameters_',     fc: tableFc(parameterRows), cols: ['type', 'name', 'value'] }
-].concat(contaminationRows === null ? [] : [
+]).concat(contaminationRows === null ? [] : [
   { prefix: 'audit_stratum_contamination_', fc: contaminationRows,
     cols: ['group', 'woody_class', 'dNDVI_mean', 'n_cells', 'from_year', 'to_year'] }
 ]).forEach(function (t) {
