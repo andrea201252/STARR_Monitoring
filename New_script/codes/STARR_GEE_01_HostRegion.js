@@ -26,28 +26,37 @@
 // 0. USER INPUTS
 // ────────────────────────────────────────────────────────────
 
-var PROJECT_ASSET   = 'projects/giscentral-gee/assets/Idiofa_lobi/Final_PA_NoPlant_ForGEE';
-var ECOREGION_NAMES = ['Southern Congolian forest-savanna'];   // RESOLVE/ECOREGIONS/2017 ECO_NAME
-var COUNTRY_NAME    = 'Democratic Republic of the Congo';      // FAO/GAUL_SIMPLIFIED_500m/2015 ADM0_NAME
-var CLIP_TO_COUNTRY = true;
+// ── SETTINGS (nested code) ──
+// Project values are set by hand ONCE in STARR_GEE_00_Settings.js and loaded here with
+// require(). Copy that script into the Code Editor and put its path below (Owner repo path +
+// ':' + folder/script). '' = use the defaults written in this script.
+var SETTINGS_PATH = '';   // e.g. 'users/<owner>/<repo>:STARR/00_Settings'
+var S = SETTINGS_PATH !== '' ? require(SETTINGS_PATH).settings : {};
+function setting(name, dflt) { return S[name] !== undefined ? S[name] : dflt; }
+if (SETTINGS_PATH !== '') print('Settings loaded from ' + SETTINGS_PATH + ' (project: ' + S.PROJECT_NAME + ')');
+
+var PROJECT_ASSET   = setting('PROJECT_ASSET', 'projects/giscentral-gee/assets/Idiofa_lobi/Final_PA_NoPlant_ForGEE');
+var ECOREGION_NAMES = setting('ECOREGION_NAMES', ['Southern Congolian forest-savanna']);   // RESOLVE/ECOREGIONS/2017 ECO_NAME
+var COUNTRY_NAME    = setting('COUNTRY_NAME', 'Democratic Republic of the Congo');      // FAO/GAUL_SIMPLIFIED_500m/2015 ADM0_NAME
+var CLIP_TO_COUNTRY = setting('CLIP_TO_COUNTRY', true);
 
 // Fixed host-region buffer around the Activity Area (Andrea, 2026-12-29: 100 km).
-var HOST_BUFFER_KM  = 100;
+var HOST_BUFFER_KM  = setting('HOST_BUFFER_KM', 100);
 
-var RUN_ID          = 'Idiofa_Lobi_2018_STARRv1_v11';
-var ASSET_FOLDER    = 'projects/giscentral-gee/assets/Idiofa_lobi';
-var EXPORT_FOLDER   = 'Idiofa_Lobi_v11';                       // Drive folder
-var EXPORT_CRS      = 'EPSG:32734';                            // must match script 2
-var SCALE_M         = 30;                                      // must match script 2
+var RUN_ID          = setting('RUN_ID', 'Idiofa_Lobi_2018_STARRv1_v11');
+var ASSET_FOLDER    = setting('ASSET_FOLDER', 'projects/giscentral-gee/assets/Idiofa_lobi');
+var EXPORT_FOLDER   = setting('EXPORT_FOLDER', 'Idiofa_Lobi_v11');                       // Drive folder
+var EXPORT_CRS      = setting('EXPORT_CRS', 'EPSG:32734');                            // must match script 2
+var SCALE_M         = setting('SCALE_M', 30);                                      // must match script 2
 
 // Leakage Monitoring Zone (Sections 10.4.7-10.4.9). Empty: provisional fixed exclusion.
-var LMZ_ASSET            = '';
-var CONTROL_EXCLUSION_KM = 5;
+var LMZ_ASSET            = setting('LMZ_ASSET', '');
+var CONTROL_EXCLUSION_KM = setting('CONTROL_EXCLUSION_KM', 5);
 
 // Donor exclusions (§7.3.4.8). Use a dated WDPA version before locking the donor pool.
-var EXCLUDE_PROTECTED_AREAS = true;
-var WDPA_ASSET = 'WCMC/WDPA/current/polygons';
-var DONOR_EXCLUSION_ASSETS = {
+var EXCLUDE_PROTECTED_AREAS = setting('EXCLUDE_PROTECTED_AREAS', true);
+var WDPA_ASSET = setting('WDPA_ASSET', 'WCMC/WDPA/current/polygons');
+var DONOR_EXCLUSION_ASSETS = setting('DONOR_EXCLUSION_ASSETS', {
   mining: [
     'projects/sat-io/open-datasets/global-mining/global_mining_polygons',
     'projects/sat-io/open-datasets/global-mining/global_mining_footprints'
@@ -55,8 +64,8 @@ var DONOR_EXCLUSION_ASSETS = {
   third_party_carbon:  [],
   non_carbon_planting: [],
   other:               []
-};
-var DONOR_EXCLUSION_NONE_FOUND = [];   // categories checked with none found, e.g. ['third_party_carbon']
+});
+var DONOR_EXCLUSION_NONE_FOUND = setting('DONOR_EXCLUSION_NONE_FOUND', []);   // categories checked with none found, e.g. ['third_party_carbon']
 
 // Vertex simplification of the saved polygons (m). Keeps every later clip cheap.
 var SIMPLIFY_M = 30;

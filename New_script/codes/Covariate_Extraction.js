@@ -58,24 +58,33 @@
 // 0. USER INPUTS
 // ────────────────────────────────────────────────────────────
 
+// ── SETTINGS (nested code) ──
+// Project values are set by hand ONCE in STARR_GEE_00_Settings.js and loaded here with
+// require(). Copy that script into the Code Editor and put its path below (Owner repo path +
+// ':' + folder/script). '' = use the defaults written in this script.
+var SETTINGS_PATH = '';   // e.g. 'users/<owner>/<repo>:STARR/00_Settings'
+var S = SETTINGS_PATH !== '' ? require(SETTINGS_PATH).settings : {};
+function setting(name, dflt) { return S[name] !== undefined ? S[name] : dflt; }
+if (SETTINGS_PATH !== '') print('Settings loaded from ' + SETTINGS_PATH + ' (project: ' + S.PROJECT_NAME + ')');
+
 // GEE SCRIPT 2 OF 2. Run STARR_GEE_01_HostRegion.js first (same RUN_ID, EXPORT_CRS, SCALE_M)
 // and set the two assets it writes: the covariates are then clipped to the saved host region
 // and the saved exclusion raster, instead of rebuilding buffers, intersections and exclusion
 // masks in every export task. '' = old behaviour (everything built here).
-var HOST_REGION_ASSET = '';   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_host_region_<RUN_ID>'
-var EXCLUSION_ASSET   = '';   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_exclusions_<RUN_ID>'
+var HOST_REGION_ASSET = setting('HOST_REGION_ASSET', '');   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_host_region_<RUN_ID>'
+var EXCLUSION_ASSET   = setting('EXCLUSION_ASSET', '');   // e.g. 'projects/giscentral-gee/assets/Idiofa_lobi/STARR_exclusions_<RUN_ID>'
 
-var PROJECT_ASSET = 'projects/giscentral-gee/assets/Idiofa_lobi/Final_PA_NoPlant_ForGEE';
+var PROJECT_ASSET = setting('PROJECT_ASSET', 'projects/giscentral-gee/assets/Idiofa_lobi/Final_PA_NoPlant_ForGEE');
 
 // RESOLVE 2017 ecoregion(s) that contain the Activity Area. With more than one,
 // Step 02 still matches only inside the same ecoregion.
-var ECOREGION_NAMES = ['Southern Congolian forest-savanna'];
-var COUNTRY_NAME    = 'Democratic Republic of the Congo';
+var ECOREGION_NAMES = setting('ECOREGION_NAMES', ['Southern Congolian forest-savanna']);
+var COUNTRY_NAME    = setting('COUNTRY_NAME', 'Democratic Republic of the Congo');
 
-var T0_YEAR     = 2018;
+var T0_YEAR     = setting('T0_YEAR', 2018);
 // Activity start date, 'YYYY-MM-DD', in T0_YEAR. If empty, 1 January of T0_YEAR is
 // used, so that nothing observed during T0_YEAR enters the covariates.
-var START_DATE  = '';
+var START_DATE  = setting('START_DATE', '');
 // Table 11 vegetation history: annual NDVI of the MATCH_YEARS years before the start.
 var MATCH_YEARS = 5;
 // Pre-trend test (Step 03, §7.3.4.9-10): PRETREND_YEARS before the start, one composite
@@ -86,13 +95,13 @@ var PRETREND_YEARS      = 5;
 var PRETREND_STEP_YEARS = 1;
 // A pixel needs at least this many valid 2-year composites (out of PRETREND_YEARS / step).
 var MIN_VALID_PERIODS   = 4;
-var SCALE_M     = 30;
+var SCALE_M     = setting('SCALE_M', 30);
 
-var RUN_ID        = 'Idiofa_Lobi_2018_STARRv1_v11';
-var EXPORT_FOLDER = 'Idiofa_Lobi_v11';
+var RUN_ID        = setting('RUN_ID', 'Idiofa_Lobi_2018_STARRv1_v11');
+var EXPORT_FOLDER = setting('EXPORT_FOLDER', 'Idiofa_Lobi_v11');
 
 // Donor search buffer around the PA (ignored when HOST_REGION_ASSET is set: script 1 fixes it).
-var MAX_DISTANCE_FROM_PROJECT_KM = 100;
+var MAX_DISTANCE_FROM_PROJECT_KM = setting('MAX_DISTANCE_FROM_PROJECT_KM', 100);
 
 // ── TENURE (Table 11: matched units share the same Tenure Status) ──
 // Project-specific layer covering the Activity Area AND the donor search zone.
@@ -100,16 +109,16 @@ var MAX_DISTANCE_FROM_PROJECT_KM = 100;
 // sum of 1, 2, 4, ... (order of the list), so land under two regimes gets its own
 // value (e.g. Communal + Private = 3). Pixels without tenure information are dropped.
 // Image: set TENURE_IS_IMAGE = true; integer class codes in the first band, 0 = unknown.
-var TENURE_ASSET    = '';
-var TENURE_IS_IMAGE = false;
-var TENURE_PROPERTY = 'tenure';
-var TENURE_CLASSES  = ['Communal', 'Private', 'State'];
+var TENURE_ASSET    = setting('TENURE_ASSET', '');
+var TENURE_IS_IMAGE = setting('TENURE_IS_IMAGE', false);
+var TENURE_PROPERTY = setting('TENURE_PROPERTY', 'tenure');
+var TENURE_CLASSES  = setting('TENURE_CLASSES', ['Communal', 'Private', 'State']);
 // Without a tenure layer (the usual case in rural Africa): when the whole host region is under
 // ONE documented regime (e.g. customary/communal land), declare it here. No band is exported;
 // concessions, protected areas and private titles must be masked (DONOR_EXCLUSION_ASSETS),
 // the regime documented with legal sources and community consultation, and Step 02 run with
 // matching.tenure_declared_uniform = true in the specification JSON. Confirm with the VVB.
-var TENURE_DECLARED_UNIFORM = '';   // e.g. 'Communal (customary)'; '' = not declared
+var TENURE_DECLARED_UNIFORM = setting('TENURE_DECLARED_UNIFORM', '');   // e.g. 'Communal (customary)'; '' = not declared
 
 // ── LAND COVER AND WOODY STRUCTURE STRATUM (before the start date) ──
 // (§7.3.4.4, §7.3.4.6, Table 11, A1.1.2, A1.3.4)
@@ -143,23 +152,23 @@ var TENURE_DECLARED_UNIFORM = '';   // e.g. 'Communal (customary)'; '' = not dec
 // 'none'  = no band: the evidence must then come from outside the pipeline.
 var WOODY_SOURCE       = 'glc_chm';
 var WOODY_CLASS_ASSET  = '';
-var LANDCOVER_SOURCE   = 'own';                    // 'own' | 'auto'
+var LANDCOVER_SOURCE   = setting('LANDCOVER_SOURCE', 'own');                    // 'own' | 'auto'
 // Own classification: image asset id, or a LIST of ids (e.g. project area + donor pool
 // tiles, same legend) mosaicked in order (first listed wins where they overlap).
 // First band = class code, 0 = nodata. An entry can also be { id: '...', from: [..], to: [..] }
 // to recode a map with another legend onto the common one (codes not in 'from' are dropped;
 // use this when 0 is a real class). Year of the classification below.
-var OWN_LULC_ASSET     = '';
-var OWN_LULC_YEAR      = null;                     // e.g. 2024 for a 2025 start, 2017 for Idiofa
+var OWN_LULC_ASSET     = setting('OWN_LULC_ASSET', '');
+var OWN_LULC_YEAR      = setting('OWN_LULC_YEAR', null);                     // e.g. 2024 for a 2025 start, 2017 for Idiofa
 // Class code of the asset → stratum group (same group numbers as below). Adapt to the
 // legend of the classification; codes not listed (e.g. water, built-up) are dropped.
-var OWN_LULC_GROUPS = [
+var OWN_LULC_GROUPS = setting('OWN_LULC_GROUPS', [
   { group: 3, codes: [1] },   // forest
   { group: 4, codes: [2] },   // shrubland
   { group: 1, codes: [3] },   // cropland
   { group: 5, codes: [4] },   // grassland
   { group: 8, codes: [6] }    // bare soil   (5 = water: dropped)
-];
+]);
 var WORLDCOVER_ASSET   = 'ESA/WorldCover/v200';
 var WORLDCOVER_YEAR    = 2021;
 var WORLDCOVER_MIXED_SHARE = 0.6;                  // PROPOSAL: fix in the pre-registration.
@@ -193,8 +202,8 @@ var GLC_GROUPS = [
 //   'glad_epoch' (DEFAULT): GLAD GLCLU2020 forest height 2000/2005/2010/2015/2020, 30 m, single
 //          images; the latest epoch BEFORE the start year is used (Idiofa 2018 -> 2015,
 //          Muraca 2025 -> 2020), so the stratum stays pre-start (A1.3.1) at no resampling cost.
-var CHM_SOURCE            = 'glad_epoch';         // 'glad_epoch' | 'glad' | 'eth' | 'meta'
-var CHM_PRECOMPUTED_ASSET = '';
+var CHM_SOURCE            = setting('CHM_SOURCE', 'glad_epoch');         // 'glad_epoch' | 'glad' | 'eth' | 'meta'
+var CHM_PRECOMPUTED_ASSET = setting('CHM_PRECOMPUTED_ASSET', '');
 var GLAD_EPOCH = [2020, 2015, 2010, 2005, 2000].filter(function (y) { return y < T0_YEAR; })[0] || 2000;
 var CHM_SOURCES = {
   glad_epoch: { asset: 'projects/glad/GLCLU2020/Forest_height_' + GLAD_EPOCH, year: GLAD_EPOCH,
@@ -214,31 +223,31 @@ var CHM_BREAKS_M       = CHM_SOURCES[CHM_SOURCE].breaks;   // PROPOSAL: fix in t
 // 2018, imagery up to 2020). A1.3.1 asks for pre-start covariates: this is a DEVIATION to
 // justify in the PDD. The export then adds a contamination check (dry-season NDVI change
 // from the last pre-start year to CHM_LATEST_YEAR, Activity Area vs donor, per stratum).
-var ALLOW_POST_START_STRATUM = false;
+var ALLOW_POST_START_STRATUM = setting('ALLOW_POST_START_STRATUM', false);
 
 // ── ADDITIONAL COVARIATES (not in Table 11) — OFF by default (Andrea, 2026-12-28) ──
 // SOC: image in t/ha (band keeps the name SOC_g_kg because the Python steps look for it).
-var INCLUDE_SOC           = false;
-var SOC_ASSET             = '';
+var INCLUDE_SOC           = setting('INCLUDE_SOC', false);
+var SOC_ASSET             = setting('SOC_ASSET', '');
 
 // ── DONOR-POOL EXCLUSIONS (STARR v1.0 §7.3.4.4, §7.3.4.8, Annex 1 A1.2.2) ──
 // Leakage Monitoring Zone: risk-based polygon delineated under Section 10.4.7-10.4.9
 // (mobility of displaced activities, land suitability, tenure, access...).
 // It MUST be excluded from the donor pool. Upload it as an asset and set its id here.
-var LMZ_ASSET = '';
+var LMZ_ASSET = setting('LMZ_ASSET', '');
 // Provisional only: used when LMZ_ASSET is empty. STARR v1.0 replaced the fixed
 // 5 km exclusion with the risk-based LMZ; a fixed distance does not replace it
 // (A1.2.2), so the export prints a warning until LMZ_ASSET is set.
-var CONTROL_EXCLUSION_KM = 5;
+var CONTROL_EXCLUSION_KM = setting('CONTROL_EXCLUSION_KM', 5);
 // Protected areas are masked from the donor pool (WDPA, polygons). 'current' changes
 // every month: before locking the donor pool, set a dated version
 // ('WCMC/WDPA/YYYYMM/polygons') so that the export can be reproduced.
-var EXCLUDE_PROTECTED_AREAS = true;
-var WDPA_ASSET = 'WCMC/WDPA/current/polygons';
+var EXCLUDE_PROTECTED_AREAS = setting('EXCLUDE_PROTECTED_AREAS', true);
+var WDPA_ASSET = setting('WDPA_ASSET', 'WCMC/WDPA/current/polygons');
 // Other areas to mask (FeatureCollection asset ids, polygons), by category. The mining
 // layers are global and incomplete: add local concessions. The other lists are
 // project-specific; the console warns while they are empty.
-var DONOR_EXCLUSION_ASSETS = {
+var DONOR_EXCLUSION_ASSETS = setting('DONOR_EXCLUSION_ASSETS', {
   mining: [
     'projects/sat-io/open-datasets/global-mining/global_mining_polygons',
     'projects/sat-io/open-datasets/global-mining/global_mining_footprints'
@@ -246,12 +255,12 @@ var DONOR_EXCLUSION_ASSETS = {
   third_party_carbon:  [],
   non_carbon_planting: [],
   other:               []
-};
+});
 // Categories checked by the project with no such area found in the donor search zone
 // (keep the evidence for the PDD), e.g. ['third_party_carbon'].
-var DONOR_EXCLUSION_NONE_FOUND = [];
+var DONOR_EXCLUSION_NONE_FOUND = setting('DONOR_EXCLUSION_NONE_FOUND', []);
 
-var CLIP_TO_COUNTRY = true;
+var CLIP_TO_COUNTRY = setting('CLIP_TO_COUNTRY', true);
 
 // Mean annual precipitation: Table 11 sets NO threshold. It asks for the same L3 ecoregion
 // and treats precipitation as a continuous covariate balanced under SMD < 0.1 (Step 02).
@@ -267,7 +276,7 @@ var WATER_OCCURRENCE_THRESHOLD = 60;
 var CLOUD_COVER_MAX = 70;
 var MIN_VALID_YEARS = 4;
 
-var EXPORT_CRS = 'EPSG:32734';   // UTM 34S (Idiofa); Muraca = 'EPSG:32736'
+var EXPORT_CRS = setting('EXPORT_CRS', 'EPSG:32734');   // UTM 34S (Idiofa); Muraca = 'EPSG:32736'
 
 // Nodata value of the exported rasters. Step 01 drops a pixel if any band is nodata.
 var NODATA = -9999;
@@ -282,9 +291,9 @@ var AUDIT_SCALE_M = 100;
 // metadata tables (sources, parameters) are exported; area/balance audits are computed in
 // Python from the downloaded rasters. true: also the console diagnostics, the valid-area
 // polygons and the audit_areas_/audit_balance_ tables (several times the cost).
-var HEAVY_GEE_AUDITS = false;
+var HEAVY_GEE_AUDITS = setting('HEAVY_GEE_AUDITS', false);
 // Map layers are computed tile by tile while you look at them and are billed too.
-var MAP_PREVIEW = false;
+var MAP_PREVIEW = setting('MAP_PREVIEW', false);
 
 // ── NDVI compositing: SEASON + STATISTIC ──────────────────
 // Southern hemisphere (Mozambique). Choose the annual NDVI composite window:
