@@ -1,0 +1,57 @@
+# -*- coding: utf-8 -*-
+"""
+ArcGIS toolbox without ArcGIS: fields, tooltips and the messages shown before the run.
+Run:  python -m pytest New_script/tests -q
+"""
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+ARC = Path(__file__).resolve().parents[1] / "codes" / "STARR_ArcGISPro"
+sys.path.insert(0, str(ARC))
+import make_tool_help as mth  # noqa: E402
+
+TOOLS = [c() for c in mth.load_toolbox().Toolbox().tools]
+
+
+@pytest.mark.parametrize("tool", TOOLS, ids=lambda t: type(t).__name__)
+def test_every_field_has_a_tooltip_and_the_files_are_up_to_date(tool, tmp_path):
+    names = [p.name for p in tool.getParameterInfo()]
+    assert len(names) == len(set(names)) and not [n for n in names if len(mth.PARAM_HELP.get(n, "")) < 30]
+    f = ARC / f"STARR_SEMDB.{type(tool).__name__}.pyt.xml"
+    assert f.read_text(encoding="utf-8") == mth.tool_xml(tool), "run make_tool_help.py"
+    root = ET.parse(f).getroot()
+    assert [p.get("name") for p in root.iter("param")] == names
+
+
+def fields(tool, **values):
+    params = tool.getParameterInfo()
+    p = {q.name: q for q in params}
+    for k, v in values.items():
+        p[k].value = v
+    tool.updateParameters(params)
+    tool.updateMessages(params)
+    return p
+
+
+AGB = {n: "x.tif" for n in ("agb_control_t0", "agb_control_y", "agb_project_t0", "agb_project_y")}
+
+
+def test_messages_before_the_run():
+    p = fields(TOOLS[0])
+    assert p["donor_exclusions"].message[0] == "WARNING" and p["agb_control_t0"].message[0] == "ERROR"
+    assert p["carbon_model_prediction_se"].message[0] == "ERROR"
+    p = fields(TOOLS[0], run_step_05=False, donor_exclusions="excl.shp")
+    assert not [q.name for q in p.values() if q.message]
+    assert not p["agb_control_t0"].enabled and p["t0_year"].enabled and p["donor_exclusions"].enabled
+    p = fields(TOOLS[0], donor_exclusions="excl.shp", carbon_model_prediction_se=0.1, monitoring_year=2024, **AGB)
+    assert [q.name for q in p.values() if q.message] == ["monitoring_year"]             # 6 years after 2018
+    p = fields(TOOLS[0], donor_exclusions="excl.shp", carbon_model_prediction_se=0.1, monitoring_year=2024,
+               previous_monitoring_year=2019, **AGB)
+    assert not [q.name for q in p.values() if q.message]
+
+
+def test_every_tooltip_belongs_to_a_field():
+    assert set(mth.PARAM_HELP) == {p.name for t in TOOLS for p in t.getParameterInfo()}

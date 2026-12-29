@@ -2,7 +2,7 @@
 
 This repository implements a raster-first workflow for the Gold Standard STARR Track 1 SEMDB approach.
 
-The pipeline extracts project and donor covariate pixels from GEE-exported rasters, applies spatial eligibility masks and donor-pool exclusions, performs pre-registered propensity score matching, runs pre-registered pre-trend tests, locks the final reference area, and calculates the reference-area rate ΔC_ref, `UNC_BSL` and the baseline removals `BR_unadj` / `BR_crediting` from the locked matched reference pixels.
+Google Earth Engine prepares only the donor pool (host region minus forest at T0) and the covariates. The pipeline then reads the project and donor pixels, removes the exclusions with dissolved shapefiles, performs pre-registered propensity score matching, runs pre-registered pre-trend tests, locks the final reference area, and calculates the reference-area rate ΔC_ref, `UNC_BSL` and the baseline removals `BR_unadj` / `BR_crediting` from the locked matched reference pixels.
 
 **Methodology version.** The code follows the final **GS4GG PAA M400-20 STARR v1.0** (published 23/12/2026). Main differences from the consultation draft that the code used before:
 
@@ -13,7 +13,7 @@ The pipeline extracts project and donor covariate pixels from GEE-exported raste
 | Table 11 | Texture, tenure, L3 ecoregion exact; elevation ±200 m; slope ±10°; MAP under SMD < 0.1; pre-activity NDVI equivalence (TOST) + woody structure evidence | Step 02 |
 | Balance | SMD < 0.1 on every continuous covariate; failure → design invalid (no trimming) | Step 02, §7.3.4.7 |
 | Pre-trends | ≥ 5 pre-activity years, slope-equivalence or placebo test with pre-registered margins, serial correlation, effect size | Step 03, §7.3.4.10, A1.3.5 |
-| Donor pool | Excludes Activity Area and Leakage Monitoring Zone; masks protected areas, mining, other carbon projects, non-carbon plantings | Step 01, GEE, §7.3.4.4 |
+| Donor pool | Host region minus forest at T0 in GEE; Activity Area, Leakage Monitoring Zone, protected areas, mining, other projects removed in Step 01 | GEE script 1, Step 01, §7.3.4.4 |
 | ΔC_ref | Matching-weighted mean of per-pixel (C_t − C_prev)/Δt; carbon-model prediction error in the SE; bias correction if significant | Step 05, A1.5 |
 | UNC_BSL | `0.654 × t95 × SE / mean`, fallback 0.10 (draft used 1.645·SE/mean) | Step 05, Eq. 5 |
 | Negative rate | Set to zero; no override | Step 05, §7.5.2, §7.7.4 |
@@ -33,6 +33,9 @@ The workflow is organized into sequential scripts.
 
 | Step | Script | Purpose |
 |---|---|---|
+| GEE 0 | `STARR_GEE_00_Settings.js` | Project, run ID, assets, ecoregions, country: the only GEE file to edit |
+| GEE 1 | `STARR_GEE_01_HostRegion.js` | Final donor pool = buffer ∩ ecoregion ∩ country, minus forest at T0 (value 1 of the T0 map). No exclusion |
+| GEE 2 | `Covariate_Extraction.js` | Covariates on the final donor pool and on the Activity Area only |
 | 00 | `00_STARR_run_steps_01_to_05.py` | Main parametric runner for Steps 01–05 |
 | 00b | `00b_STARR_compare_extents.py` | Optional multi-extent comparison runner |
 | 01 | `01_STARR_raster_extract.py` | Raster extraction and spatial masking |
@@ -40,7 +43,7 @@ The workflow is organized into sequential scripts.
 | – | `starr_preregistration.py` | Pre-registered specification (DEFAULT_SPEC) and shared statistics |
 | 03 | `03_STARR_twin_test_selection.py` | Pre-registered pre-trend tests (no pair trimming) |
 | 04 | `04_STARR_reference_area_lock.py` | Final reference area construction and lock |
-| 04b | `STARR_Biomass_Monitoring.ipynb` + `starr_biomass_model.py` | Monitoring only: AGB of the locked pixels at the two dates from GEDI L4A and Satellite Embedding, and the carbon model for Step 05 |
+| – | `STARR_Biomass_Monitoring.ipynb` (stand-alone) | Monitoring only: AGB of the locked pixels at the two dates from GEDI L4A and Satellite Embedding, and the carbon model for Step 05 |
 | 05 | `05_STARR_baseline_confidence_interval_UNCBSL.py` | ΔC_ref, UNC_BSL (Eq. 5), BR_unadj (Eq. 3), BR_crediting |
 | 05 alternative | `05_STARR_baseline_uncertainty.py` | Extended baseline uncertainty + BR calculation variant |
 
@@ -86,8 +89,8 @@ Recommended external data layout:
 /data_or_drive_root/
 ├── covariates_project_<RUN_ID_BASE>.tif
 ├── covariates_donor_<RUN_ID_BASE>.tif
-├── FNF18_fullBuffer.shp
-├── Eligible_FNF_fullBuffer.shp
+├── donor_exclusions.shp
+├── pa_exclusions.shp
 └── STARR_outputs/
     └── <effective_run_id>/
         ├── 01_extract/
@@ -226,9 +229,9 @@ RUN_ID_BASE = "your_run_id_base"
 
 BASE_DIR = "/path/to/folder/containing/gee/tifs"
 
-FNF_SHAPEFILE = "/path/to/FNF18_fullBuffer.shp"
+DONOR_EXCLUSIONS = "/path/to/donor_exclusions.shp"
 
-ELIGIBLE_SHAPEFILE = "/path/to/Eligible_FNF_fullBuffer.shp"
+PA_EXCLUSIONS = "/path/to/pa_exclusions.shp"
 ```
 
 ---
@@ -277,54 +280,30 @@ Expected files:
 /content/drive/MyDrive/STARR_Idiofa_New_V2/
 ├── covariates_project_<RUN_ID_BASE>.tif
 ├── covariates_donor_<RUN_ID_BASE>.tif
-├── FNF18_fullBuffer.shp
-└── Eligible_FNF_fullBuffer.shp
+├── donor_exclusions.shp
+└── pa_exclusions.shp
 ```
 
 The same directory is also used as the root where `STARR_outputs/` is created.
 
 ---
 
-## 4.3 `FNF_SHAPEFILE`
+## 4.3 `DONOR_EXCLUSIONS` and `PA_EXCLUSIONS`
 
-`FNF_SHAPEFILE` is the shapefile containing forest-at-T0 polygons.
+Polygon shapefiles of the land to **remove**, better if already dissolved. A list of paths is dissolved into one polygon.
 
-It is used to remove forest-at-T0 pixels from both:
+| Input | Content |
+|---|---|
+| `DONOR_EXCLUSIONS` | Leakage Monitoring Zone (required), protected areas, mining, other carbon projects, non-carbon plantations, land that is not eligible |
+| `PA_EXCLUSIONS` | pre-existing woody vegetation, roads, settlements, water, areas not planted |
 
-1. project area pixels;
-2. donor pixels.
+A pixel is removed when its centre is inside the polygon. Activity Area pixels are always removed from the donor pool. The dissolved polygons are saved in `01_extract/` and the effect of each one in `extraction_report.json`. A missing file, a file without CRS or without polygons stops the run.
 
-Example:
-
-```python
-FNF_SHAPEFILE = "/content/drive/MyDrive/STARR_Idiofa_New_V2/FNF18_fullBuffer.shp"
-```
-
-Set it to `None` only if this spatial filter must be disabled:
-
-```python
-FNF_SHAPEFILE = None
-```
-
----
+Layers of land to **keep** do not go here. `FNF18_fullBuffer` is one of them: it holds the non-forest land. Step 01 warns when a layer removes more than 60 % of the pixels.
 
 ## 4.4 `ELIGIBLE_SHAPEFILE`
 
-`ELIGIBLE_SHAPEFILE` is the shapefile containing donor-eligible non-forest areas.
-
-It is applied only to donor pixels.
-
-Example:
-
-```python
-ELIGIBLE_SHAPEFILE = "/content/drive/MyDrive/STARR_Idiofa_New_V2/Eligible_FNF_fullBuffer.shp"
-```
-
-Set it to `None` only if this spatial filter must be disabled:
-
-```python
-ELIGIBLE_SHAPEFILE = None
-```
+Optional, it works the other way round: the donor keeps only the pixels inside it (for example `Eligible_FNF_fullBuffer.shp`). `None` = off.
 
 ---
 
@@ -357,7 +336,7 @@ Each step writes its outputs into a dedicated subfolder.
 
 The project and donor rasters must contain consistent band names.
 
-Bands written by `New_script/codes/Covariate_Extraction.js` (v10, STARR v1.0):
+Bands written by `New_script/codes/Covariate_Extraction.js` (v12, STARR v1.0):
 
 | Band | Content | Use in Step 02 |
 |---|---|---|
@@ -376,17 +355,9 @@ Bands written by `New_script/codes/Covariate_Extraction.js` (v10, STARR v1.0):
 
 No band uses images acquired on or after `START_DATE` (A1.3.1). `NDVI_<T0-k>` is the k-th year before the start date; the exact dates are in `data_sources_<RUN_ID>.csv`.
 
-The script also exports:
+The script also exports `data_sources_<RUN_ID>.csv` (provider, version, dates, resolution, processing, limits of each layer, A1.4.1) and `run_parameters_<RUN_ID>.csv` (parameters and inputs still missing). Script 1 exports `donor_area_<RUN_ID>.shp`, one feature, for maps.
 
-| File | Content |
-|---|---|
-| `exclusion_map_<RUN_ID>.tif` | donor exclusions by category |
-| `audit_areas_<RUN_ID>.csv` | area lost at each check and exclusion |
-| `audit_balance_<RUN_ID>.csv` | covariate balance before and after the exclusions |
-| `data_sources_<RUN_ID>.csv` | provider, version, dates, resolution, processing, limits of each layer (A1.4.1) |
-| `run_parameters_<RUN_ID>.csv` | parameters of the run and inputs still missing |
-
-Inputs to supply in the script: `START_DATE`, `TENURE_ASSET`, `LMZ_ASSET`, and the third-party carbon, non-carbon planting and local mining layers in `DONOR_EXCLUSION_ASSETS`. The console ends with the list of those still missing.
+Project values are set in `STARR_GEE_00_Settings.js`. The console ends with the list of the missing inputs.
 
 Project and donor rasters must use the same schema.
 
@@ -414,7 +385,7 @@ Categorical codes (`tenure`, `ecoregion`, `woody_class`, `TEXTURE_USDA`, `WRB2_C
 
 ---
 
-# 7. Step 01 — Raster extraction and spatial masking
+# 7. Step 01 — Raster extraction and exclusions
 
 Script:
 
@@ -454,12 +425,10 @@ covariates_donor_<RUN_ID_BASE>*.tif
    - source tile.
 9. Applies project-area edge exclusion.
 10. Optionally applies spatial sampling to the project pixels if the PA is too large.
-11. Applies `FNF_SHAPEFILE` to remove forest-at-T0 pixels from the project area.
+11. Removes `PA_EXCLUSIONS` from the project area (before the edge exclusion).
 12. Computes the donor clip window from project bbox + `DONOR_EXTENT_KM`.
 13. Loads only the clipped donor raster window.
-14. Applies donor spatial filters:
-   - removes donor pixels inside `FNF_SHAPEFILE`;
-   - keeps only donor pixels inside `ELIGIBLE_SHAPEFILE`.
+14. Removes the Activity Area pixels and `DONOR_EXCLUSIONS` from the donor pool; keeps only `ELIGIBLE_SHAPEFILE`, when given.
 15. Saves extracted pixel tables and diagnostic outputs.
 
 ---
@@ -475,15 +444,14 @@ BASE_DIR_CANDIDATES = []
 OUTPUT_FORMAT = "parquet"
 BLOCK_HEIGHT = 2048
 
-FNF_SHAPEFILE = None
+DONOR_EXCLUSIONS = None
+PA_EXCLUSIONS = None
 ELIGIBLE_SHAPEFILE = None
-
-SHP_ALL_TOUCHED = False
 
 PA_EDGE_EXCLUSION_ENABLED = True
 PA_EDGE_EXCLUSION_N_PIXELS = 1
 
-PA_SPATIAL_SAMPLE_ENABLED = True
+PA_SPATIAL_SAMPLE_ENABLED = False
 PA_MAX_PIXELS = 150_000
 PA_SPATIAL_GRID_STEP_M = 150.0
 ```
@@ -895,7 +863,7 @@ BIOMASS_TO_CARBON_FRACTION = 0.47
 
 ## 11.3b Biomass from GEDI L4A and Satellite Embedding
 
-`New_script/codes/STARR_Biomass_Monitoring.ipynb` runs after Step 04 and calls Step 05 at the end. It reads tables only, never embedding images: GEDI footprints from the vector tables `LARSE/GEDI/GEDI04_A_002`, and the embedding of the locked pixels.
+`New_script/codes/STARR_Biomass_Monitoring.ipynb` is stand-alone: all its code is inside, it imports no STARR script and no tool calls it. It reads `twin_tested_pixels.parquet` of a locked run and ends with the values to copy into Step 05 (`values_for_step05.json`). It reads tables only, never embedding images: GEDI footprints from the vector tables `LARSE/GEDI/GEDI04_A_002`, and the embedding of the locked pixels.
 
 ```text
 04b_biomass_monitoring/
@@ -905,7 +873,7 @@ BIOMASS_TO_CARBON_FRACTION = 0.47
 └── validation_by_*.csv, validation_scatter.png                       (A1.5.3)
 ```
 
-The bias correction is already in the rasters, date by date, so `bias_tC_ha` stays `None` in Step 05. Without field plots the report keeps A1.5.5 as an open issue. Values marked `PROPOSAL` in `DEFAULT_BIOMASS_SPEC` must be confirmed before ΔC_ref is examined.
+The bias correction is already in the rasters, date by date, so `bias_tC_ha` stays `None` in Step 05. Without field plots the report keeps A1.5.5 as an open issue. Values marked `PROPOSAL` in `DEFAULT_BIOMASS_SPEC` (§2 of the notebook) must be confirmed before ΔC_ref is examined.
 
 ---
 

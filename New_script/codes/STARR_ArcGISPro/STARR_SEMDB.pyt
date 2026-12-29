@@ -12,8 +12,12 @@ UNCHANGED from the same step modules used in Colab (folder ./steps), so the
 numbers are identical. Only the raster/vector I/O uses GDAL/pyproj (bundled with
 ArcGIS Pro) instead of rasterio/geopandas — no extra installation required.
 
-The GEE covariate/AGB rasters are prepared exactly as before (the JavaScript
-export is unchanged); this tool starts from those GeoTIFFs.
+The covariate rasters come from the GEE scripts, which prepare only the donor pool
+(host region minus forest at T0). The exclusions of the donor pool and of the Activity
+Area are applied here, from dissolved polygon layers. The biomass rasters come from the
+stand-alone notebook STARR_Biomass_Monitoring.ipynb or from any other carbon model.
+
+Text of the tooltips and of the step messages: starr_tool_help.py.
 
 STATUS: first ArcGIS build (v0.1) — validate in ArcGIS Pro and report any arcpy
 message; the statistical results match the Colab pipeline by construction.
@@ -31,6 +35,95 @@ import arcpy
 # ── module loading ──────────────────────────────────────────────────────────
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _STEPS = os.path.join(_HERE, "steps")
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from starr_tool_help import STEP_HELP  # noqa: E402
+
+# Groups of fields in the tool dialog. Fields without a group are always visible.
+CAT_MATCH = "Matching rules (Step 02)"
+CAT_MAP = "Reference Area map (Step 04)"
+CAT_DATES = "Baseline: dates and area (Step 05)"
+CAT_AGB = "Baseline: biomass rasters (Step 05)"
+CAT_ERR = "Baseline: model error and quality checks (Step 05)"
+
+
+def _adder(params):
+    """add(name, label, datatype, ...) appends a field to params."""
+    def add(name, label, dtype, default=None, optional=False, filter_list=None, category=None, multi=False):
+        p = arcpy.Parameter(displayName=label, name=name, datatype=dtype,
+                            parameterType="Optional" if optional else "Required", direction="Input",
+                            multiValue=multi)
+        if category:
+            p.category = category
+        if default is not None:
+            p.value = default
+        if filter_list is not None:
+            p.filter.type = "ValueList"
+            p.filter.list = filter_list
+        params.append(p)
+        return p
+    return add
+
+
+def _step05_params(add, required):
+    """Fields of Step 05, the same in the two tools."""
+    opt = not required
+    add("t0_year", "T0 year (activity start)", "GPLong", 2018, opt, category=CAT_DATES)
+    add("previous_monitoring_year", "Previous verification year (empty = T0)", "GPLong", optional=True, category=CAT_DATES)
+    add("monitoring_year", "Monitoring year", "GPLong", 2022, opt, category=CAT_DATES)
+    add("project_area_ha", "Activity Area, net (ha)", "GPDouble", 15713.91, opt, category=CAT_DATES)
+    add("min_monitoring_period_years", "Phase 2 starts in Year", "GPDouble", 4.0, True, category=CAT_DATES)
+    add("phase1_exception", "Slow-growth exception (Phase 2 up to Year 9)", "GPBoolean", False, True, category=CAT_DATES)
+    add("agb_control_t0", "Biomass, donor pool: first date", "DERasterDataset", optional=opt, category=CAT_AGB)
+    add("agb_control_y", "Biomass, donor pool: monitoring year", "DERasterDataset", optional=opt, category=CAT_AGB)
+    add("agb_project_t0", "Biomass, Activity Area: first date", "DERasterDataset", optional=opt, category=CAT_AGB)
+    add("agb_project_y", "Biomass, Activity Area: monitoring year", "DERasterDataset", optional=opt, category=CAT_AGB)
+    add("raster_units", "Unit of the biomass rasters", "GPString", "AGB_Mg_ha", True, ["AGB_Mg_ha", "tC_ha"], CAT_AGB)
+    add("biomass_to_carbon_fraction", "Carbon fraction (CF)", "GPDouble", 0.47, True, category=CAT_AGB)
+    add("root_to_shoot_ratio", "Root-to-shoot ratio (R)", "GPDouble", 0.4, True, category=CAT_AGB)
+    add("carbon_model_prediction_se", "Model error of the mean change (tC/ha/yr)", "GPDouble", optional=True, category=CAT_ERR)
+    add("carbon_model_rmse_tC_ha", "or: model RMSE (tC/ha)", "GPDouble", optional=True, category=CAT_ERR)
+    add("carbon_model_bias_tC_ha", "Model bias (tC/ha)", "GPDouble", optional=True, category=CAT_ERR)
+    add("carbon_model_bias_se_tC_ha", "Standard error of the bias (tC/ha)", "GPDouble", optional=True, category=CAT_ERR)
+    add("use_block_ci", "Error by spatial blocks (conservative)", "GPBoolean", True, True, category=CAT_ERR)
+    add("block_size_m", "Block size (m)", "GPDouble", 500.0, True, category=CAT_ERR)
+    add("luc_map_overall_accuracy", "Land-cover map accuracy (0-1)", "GPDouble", optional=True, category=CAT_ERR)
+    add("ra_cloud_cover_pct", "Cloud cover over the Reference Area (%)", "GPDouble", optional=True, category=CAT_ERR)
+
+
+STEP05_FIELDS = ("t0_year previous_monitoring_year monitoring_year project_area_ha min_monitoring_period_years "
+                 "phase1_exception agb_control_t0 agb_control_y agb_project_t0 agb_project_y raster_units "
+                 "biomass_to_carbon_fraction root_to_shoot_ratio carbon_model_prediction_se carbon_model_rmse_tC_ha "
+                 "carbon_model_bias_tC_ha carbon_model_bias_se_tC_ha use_block_ci block_size_m "
+                 "luc_map_overall_accuracy ra_cloud_cover_pct").split()
+
+
+def _check_step05_fields(p):
+    """Messages shown next to the fields before the run."""
+    t0, prev, year = (p[n].value for n in ("t0_year", "previous_monitoring_year", "monitoring_year"))
+    if t0 and year:
+        first = prev or t0
+        if prev and prev < t0:
+            p["previous_monitoring_year"].setErrorMessage("It cannot be before the T0 year.")
+        elif year <= first:
+            p["monitoring_year"].setErrorMessage(f"It must be after {first}, the first date.")
+        elif year - first > 5:
+            p["monitoring_year"].setWarningMessage(
+                f"{year - first} years after {first}: STARR asks for a verification at least every 5 years (§15.2.1).")
+    for n in ("agb_control_t0", "agb_control_y", "agb_project_t0", "agb_project_y"):
+        if not p[n].valueAsText:
+            p[n].setErrorMessage("Step 05 needs this biomass raster.")
+    if not p["project_area_ha"].value or float(p["project_area_ha"].value) <= 0:
+        p["project_area_ha"].setErrorMessage("Write the net Activity Area in hectares.")
+    limit = 9 if p["phase1_exception"].value else 4
+    if p["min_monitoring_period_years"].value and float(p["min_monitoring_period_years"].value) > limit:
+        p["min_monitoring_period_years"].setErrorMessage(f"Phase 2 starts at the latest in Year {limit}.")
+    no_error = p["carbon_model_prediction_se"].value is None and p["carbon_model_rmse_tC_ha"].value is None
+    if no_error and not p["diagnostic_run"].value:
+        p["carbon_model_prediction_se"].setErrorMessage(
+            "Write the model error here, or the RMSE in the next field: STARR requires it in UNC_BSL (A1.5.1).")
+    if p["diagnostic_run"].value:
+        p["diagnostic_run"].setWarningMessage("Test run: the outputs are marked NON-COMPLIANT.")
 
 
 def _load(mod_name, filename, folder=_HERE):
@@ -159,70 +252,53 @@ class STARRBaselineTool(object):
                             "baseline with UNC_BSL = 0.654·t·SE/mean.")
         self.canRunInBackground = False
 
-    # ── parameters (mirror the Colab §1 form) ────────────────────────────────
+    # ── fields (mirror the Colab §1 form; tooltips in starr_tool_help.py) ──────
     def getParameterInfo(self):
         P = []
-
-        def add(name, label, dtype, default=None, optional=False, direction="Input",
-                ptype="Required", filter_list=None):
-            p = arcpy.Parameter(displayName=label, name=name, datatype=dtype,
-                                parameterType=("Optional" if optional else ptype),
-                                direction=direction)
-            if default is not None:
-                p.value = default
-            if filter_list is not None:
-                p.filter.type = "ValueList"
-                p.filter.list = filter_list
-            P.append(p)
-            return p
-
-        # identity
+        add = _adder(P)
         add("project_name", "Project name", "GPString", "Idiofa_Lobi")
-        add("run_id_base", "Run ID (base, no path/suffix)", "GPString",
-            "Idiofa_Lobi_2018_buf50km_excl5km_WRB2_v09_raster")
-        # covariate rasters (already exported by GEE)
-        add("project_raster", "Project covariate raster (GeoTIFF stack)", "DERasterDataset")
-        add("donor_raster", "Donor covariate raster (GeoTIFF stack)", "DERasterDataset")
+        add("run_id_base", "Run ID", "GPString", "Idiofa_Lobi_2018_STARRv1_v12")
+        add("project_raster", "Covariates of the Activity Area (GEE raster)", "DERasterDataset")
+        add("donor_raster", "Covariates of the donor pool (GEE raster)", "DERasterDataset")
         add("output_folder", "Output folder", "DEFolder")
-        # spatial filters (optional)
-        add("fnf_shapefile", "FNF shapefile (donor forest/non-forest)", "DEFeatureClass", optional=True)
-        add("eligible_shapefile", "Eligible shapefile (donor)", "DEFeatureClass", optional=True)
-        add("use_eligibility", "Apply eligibility filter to donor", "GPBoolean", True, optional=True)
-        add("donor_extent_km", "Donor extent around PA edge", "GPString", "full",
-            optional=True, filter_list=["full", "5", "10", "20", "30", "40", "50", "60"])
-        # matching parameters
-        add("k_neighbours", "Matching ratio k (PSM, with replacement) — part of the pre-registered spec", "GPLong", 1, optional=True)
-        add("knn_query_candidates", "PS candidates screened per activity pixel", "GPLong", 150, optional=True)
-        add("n_donor_sample", "Donor sample cap (0 = all)", "GPLong", 800000, optional=True)
-        # spatialised Reference Area (Step 04)
-        add("ra_bandwidth_m", "Reference Area boundary: kernel bandwidth (m)", "GPDouble", 500.0, optional=True)
-        add("ra_core_weight_pct", "Reference Area boundary: % of matching weight enclosed by the core", "GPDouble", 95.0, optional=True)
-        # Step 05
-        add("run_step_05", "Run Step 05 (baseline / CI / UNCBSL)", "GPBoolean", True, optional=True)
-        add("t0_year", "T0 year", "GPLong", 2018, optional=True)
-        add("monitoring_year", "Monitoring year", "GPLong", 2022, optional=True)
-        add("min_monitoring_period_years", "Phase 2 start (Year after T0; <=4, <=9 under the §7.3.7.3(a) exception)", "GPDouble", 4.0, optional=True)
-        add("project_area_ha", "Project area (ha)", "GPDouble", 15713.91, optional=True)
-        add("raster_units", "AGB raster units", "GPString", "AGB_Mg_ha",
-            optional=True, filter_list=["AGB_Mg_ha", "tC_ha"])
-        add("agb_control_t0", "AGB raster — control/donor T0", "DERasterDataset", optional=True)
-        add("agb_control_y", "AGB raster — control/donor monitoring year", "DERasterDataset", optional=True)
-        add("agb_project_t0", "AGB raster — project T0", "DERasterDataset", optional=True)
-        add("agb_project_y", "AGB raster — project monitoring year", "DERasterDataset", optional=True)
-        add("use_block_ci", "Conservative block-based CI (larger of pixel/block)", "GPBoolean", True, optional=True)
-        add("block_size_m", "Spatial block size (m)", "GPDouble", 500.0, optional=True)
-        add("root_to_shoot_ratio", "Root:shoot ratio R  (AGB→C: C = AGB × CF × (1+R); set 0 if raster is already total carbon)", "GPDouble", 0.4, optional=True)
-        add("biomass_to_carbon_fraction", "Carbon fraction CF", "GPDouble", 0.47, optional=True)
-        _add_starr_v1_params(add)
+        add("donor_exclusions", "Donor exclusions: land to REMOVE (dissolved polygons)", "GPFeatureLayer",
+            optional=True, multi=True)
+        add("pa_exclusions", "Activity Area exclusions: land to REMOVE (dissolved polygons)", "GPFeatureLayer",
+            optional=True, multi=True)
+        add("eligible_shapefile", "Eligible donor land: keep ONLY inside (optional)", "GPFeatureLayer", optional=True)
+        add("donor_extent_km", "Donor distance from the Activity Area (km)", "GPString", "full", True,
+            ["full", "5", "10", "20", "30", "40", "50", "60"])
+        add("run_step_05", "Run Step 05 (baseline)", "GPBoolean", True, True)
+        add("diagnostic_run", "Test run (NON-COMPLIANT outputs)", "GPBoolean", False, True)
+        add("k_neighbours", "Reference pixels per Activity Area pixel (k)", "GPLong", 1, True, category=CAT_MATCH)
+        add("knn_query_candidates", "Candidates checked per pixel", "GPLong", 150, True, category=CAT_MATCH)
+        add("n_donor_sample", "Maximum donor pixels (0 = all)", "GPLong", 800000, True, category=CAT_MATCH)
+        add("matching_spec_json", "Matching rules of the project (JSON)", "DEFile", optional=True, category=CAT_MATCH)
+        add("registered_spec_json", "Registered matching rules to enforce (JSON)", "DEFile", optional=True, category=CAT_MATCH)
+        add("ra_bandwidth_m", "Smoothing distance (m)", "GPDouble", 500.0, True, category=CAT_MAP)
+        add("ra_core_weight_pct", "Matched pixels in the main zones (%)", "GPDouble", 95.0, True, category=CAT_MAP)
+        _step05_params(add, required=False)
         return P
 
     def isLicensed(self):
         return True
 
     def updateParameters(self, parameters):
+        p = {q.name: q for q in parameters}
+        for n in STEP05_FIELDS:                    # T0 is needed also without Step 05
+            p[n].enabled = bool(p["run_step_05"].value) or n == "t0_year"
         return
 
     def updateMessages(self, parameters):
+        p = {q.name: q for q in parameters}
+        if not p["donor_exclusions"].valueAsText:
+            p["donor_exclusions"].setWarningMessage(
+                "No layer: the Leakage Monitoring Zone, protected areas and other projects stay in the donor pool. "
+                "STARR requires their exclusion (§7.3.4.8, A1.2.2).")
+        if p["run_step_05"].value:
+            _check_step05_fields(p)
+        elif p["diagnostic_run"].value:
+            p["diagnostic_run"].setWarningMessage("Test run: the outputs are marked NON-COMPLIANT.")
         return
 
     # ── main ─────────────────────────────────────────────────────────────────
@@ -283,6 +359,7 @@ class STARRBaselineTool(object):
             s03 = _load("s03", "03_STARR_twin_test_selection.py", _STEPS)
             s05 = _load("s05", "05_STARR_baseline_confidence_interval_UNCBSL.py", _STEPS)
             srb = _load("srb", "starr_reference_boundary.py", _STEPS)
+            excl = _load("starr_exclusions", "starr_exclusions.py", _STEPS)
             arcpy.AddMessage("Modules loaded (numpy/scipy only).")
 
             # matching parameters (fresh process — plain attribute set is enough)
@@ -291,13 +368,12 @@ class STARRBaselineTool(object):
             s02.N_DONOR_SAMPLE = (None if n_donor <= 0 else n_donor)
 
             # ── STEP 01 — covariate extraction (GDAL) ─────────────────────────
-            arcpy.AddMessage("\n[STEP 01] Reading covariate rasters (GDAL)...")
-            # Fallback CRS (used only if a covariate raster has no embedded CRS):
-            # take it from the FNF shapefile (or the eligible one), as requested.
-            _fallback_wkt = (gio.vector_srs_wkt(sval("fnf_shapefile"))
-                             or gio.vector_srs_wkt(sval("eligible_shapefile")))
-            if _fallback_wkt:
-                arcpy.AddMessage("  (fallback CRS from FNF/eligible shapefile is available)")
+            arcpy.AddMessage("\n[STEP 01] " + STEP_HELP["01"])
+            donor_layers = _layer_list(p["donor_exclusions"])
+            pa_layers = _layer_list(p["pa_exclusions"])
+            # Used only if a covariate raster has no CRS: take it from the exclusion layers.
+            _fallback_wkt = next((w for w in (gio.vector_srs_wkt(_catalog_path(arcpy, l))
+                                              for l in donor_layers + pa_layers) if w), None)
             proj_df, _, meta = gio.read_covariate_raster_to_df(
                 project_raster, tile_name="project", fallback_srs_wkt=_fallback_wkt)
             donor_df, _, _ = gio.read_covariate_raster_to_df(
@@ -310,16 +386,33 @@ class STARRBaselineTool(object):
             arcpy.AddMessage(f"  Donor pixels   : {len(donor_df):,}")
             arcpy.AddMessage(f"  Covariates     : {meta.get('continuous_covariates')}")
 
-            # optional donor spatial filters via arcpy (Spatial Analyst)
-            donor_df = _apply_donor_filters(
-                arcpy, gio, donor_df, proj_df,
-                fnf=sval("fnf_shapefile"),
-                eligible=(sval("eligible_shapefile") if bool(val("use_eligibility")) else None),
-                extent_km=sval("donor_extent_km"),
-                messages=arcpy)
+            pixel_ha = gio.raster_pixel_area_ha_gdal(project_raster)
+            pa_all = proj_df[["lon", "lat"]].copy()      # none of these can be a donor
+            if pa_layers:
+                proj_df = _exclude(arcpy, gio, excl, proj_df, pa_layers, project_raster, meta, pixel_ha,
+                                   d01, "pa_exclusions_dissolved", "Activity Area exclusions")
+            net_ha = len(proj_df) * pixel_ha
+            arcpy.AddMessage(f"  Net Activity Area (valid pixels): {net_ha:,.1f} ha")
+            if run_step_05 and project_area_ha and abs(net_ha - project_area_ha) > 0.05 * project_area_ha:
+                arcpy.AddWarning(f"  'Activity Area, net' is {project_area_ha:,.1f} ha but the valid pixels cover "
+                                 f"{net_ha:,.1f} ha: check the field and the exclusions.")
+
+            donor_df = _clip_donor_extent(arcpy, donor_df, proj_df, sval("donor_extent_km"))
+            in_pa = excl.activity_pixels_in_donor(donor_df, pa_all)
+            donor_df = donor_df.loc[~in_pa].reset_index(drop=True)
+            arcpy.AddMessage(f"  Activity Area pixels removed from the donor pool: {int(in_pa.sum()):,}")
+            if donor_layers:
+                donor_df = _exclude(arcpy, gio, excl, donor_df, donor_layers, donor_raster, meta, pixel_ha,
+                                    d01, "donor_exclusions_dissolved", "Donor exclusions")
+            else:
+                arcpy.AddWarning("  " + excl.missing_donor_exclusions_warning())
+            meta["donor_exclusions_applied"] = bool(donor_layers)
+            if sval("eligible_shapefile"):
+                donor_df = _exclude(arcpy, gio, excl, donor_df, [sval("eligible_shapefile")], donor_raster, meta,
+                                    pixel_ha, d01, "eligible_dissolved", "Eligible land", keep_inside=True)
 
             # ── STEP 02 — matching (identical core) ───────────────────────────
-            arcpy.AddMessage("\n[STEP 02] Pre-registered propensity-score matching...")
+            arcpy.AddMessage("\n[STEP 02] " + STEP_HELP["02"])
             d02 = os.path.join(out_dir, "02_matching")
             matched_df, weights, imp_df, smd_df, figs02, out02 = s02.run_matching_step(
                 base_dirs=[d01], output_dir=d02,
@@ -329,7 +422,7 @@ class STARRBaselineTool(object):
                 arcpy.AddMessage(f"  SMD max      : {round(float(smd_df['SMD'].max()), 4)}")
 
             # ── STEP 03 — twin / parallel-trends test (identical core) ────────
-            arcpy.AddMessage("\n[STEP 03] Pre-registered pre-trend test (slope equivalence + placebo)...")
+            arcpy.AddMessage("\n[STEP 03] " + STEP_HELP["03"])
             d03 = os.path.join(out_dir, "03_twin_test")
             all_pairs, twin_pixels, twin_report, figs03, out03 = s03.run_twin_test(
                 base_dirs=[out02], output_dir=d03,
@@ -337,7 +430,7 @@ class STARRBaselineTool(object):
             arcpy.AddMessage(f"  Twin-tested pixels : {len(twin_pixels):,}")
 
             # ── STEP 04 — reference-area manifest (LOCK) ──────────────────────
-            arcpy.AddMessage("\n[STEP 04] Locking reference area...")
+            arcpy.AddMessage("\n[STEP 04] " + STEP_HELP["04"])
             d04 = os.path.join(out_dir, "04_reference_area")
             os.makedirs(d04, exist_ok=True)
             _ms = _read_json(os.path.join(d02, "matching_summary.json"))
@@ -356,7 +449,7 @@ class STARRBaselineTool(object):
 
             # ── STEP 05 — baseline / CI / UNCBSL (identical math, GDAL sampling)
             if run_step_05:
-                arcpy.AddMessage("\n[STEP 05] Unadjusted baseline + UNC_BSL (STARR v1.0)...")
+                arcpy.AddMessage("\n[STEP 05] " + STEP_HELP["05"])
                 # monkeypatch the samplers → GDAL, keep every downstream number
                 s05.sample_raster_values = gio.sample_raster_values
                 s05.raster_pixel_area_ha = gio.raster_pixel_area_ha
@@ -439,36 +532,12 @@ class STARRStep05Tool(object):
 
     def getParameterInfo(self):
         P = []
-
-        def add(name, label, dtype, default=None, optional=False, filter_list=None):
-            p = arcpy.Parameter(displayName=label, name=name, datatype=dtype,
-                                parameterType=("Optional" if optional else "Required"),
-                                direction="Input")
-            if default is not None:
-                p.value = default
-            if filter_list is not None:
-                p.filter.type = "ValueList"; p.filter.list = filter_list
-            P.append(p)
-            return p
-
-        add("run_folder", "Existing run folder (contains 03_twin_test / 04_reference_area)", "DEFolder")
+        add = _adder(P)
+        add("run_folder", "Folder of the locked run", "DEFolder")
         add("project_name", "Project name", "GPString", "Idiofa_Lobi")
         add("run_id", "Run ID", "GPString", "run")
-        add("t0_year", "T0 year", "GPLong", 2018)
-        add("monitoring_year", "Monitoring year", "GPLong", 2022)
-        add("min_monitoring_period_years", "Phase 2 start (Year after T0; <=4, <=9 under the §7.3.7.3(a) exception)", "GPDouble", 4.0, optional=True)
-        add("project_area_ha", "Project area (ha)", "GPDouble", 15713.91)
-        add("raster_units", "AGB raster units", "GPString", "AGB_Mg_ha",
-            optional=True, filter_list=["AGB_Mg_ha", "tC_ha"])
-        add("agb_control_t0", "AGB raster — control/donor T0", "DERasterDataset")
-        add("agb_control_y", "AGB raster — control/donor monitoring year", "DERasterDataset")
-        add("agb_project_t0", "AGB raster — project T0", "DERasterDataset")
-        add("agb_project_y", "AGB raster — project monitoring year", "DERasterDataset")
-        add("use_block_ci", "Conservative block-based CI", "GPBoolean", True, optional=True)
-        add("block_size_m", "Spatial block size (m)", "GPDouble", 500.0, optional=True)
-        add("root_to_shoot_ratio", "Root:shoot ratio R  (AGB→C: C = AGB × CF × (1+R); set 0 if raster is already total carbon)", "GPDouble", 0.4, optional=True)
-        add("biomass_to_carbon_fraction", "Carbon fraction CF", "GPDouble", 0.47, optional=True)
-        _add_starr_v1_params(add, matching=False)
+        add("diagnostic_run", "Test run (NON-COMPLIANT outputs)", "GPBoolean", False, True)
+        _step05_params(add, required=True)
         return P
 
     def isLicensed(self):
@@ -478,6 +547,11 @@ class STARRStep05Tool(object):
         return
 
     def updateMessages(self, parameters):
+        p = {q.name: q for q in parameters}
+        folder = p["run_folder"].valueAsText
+        if folder and not all(os.path.isdir(os.path.join(folder, d)) for d in ("03_twin_test", "04_reference_area")):
+            p["run_folder"].setErrorMessage("This folder has no 03_twin_test and 04_reference_area: choose a locked run.")
+        _check_step05_fields(p)
         return
 
     def execute(self, parameters, messages):
@@ -528,6 +602,7 @@ class STARRStep05Tool(object):
                 s05.BIOMASS_TO_CARBON_FRACTION = float(_cf)
             arcpy.AddMessage(f"  Carbon: CF={s05.BIOMASS_TO_CARBON_FRACTION} R(root:shoot)={s05.ROOT_TO_SHOOT_RATIO}")
 
+            arcpy.AddMessage("\n[STEP 05] " + STEP_HELP["05"])
             donor_spec = _agb_spec(sval("agb_control_t0"), sval("agb_control_y"), raster_units)
             project_spec = _agb_spec(sval("agb_project_t0"), sval("agb_project_y"), raster_units)
             d05 = os.path.join(run_folder, "05_baseline_CI_UNCBSL")
@@ -588,23 +663,6 @@ def _agb_spec(t0_path, y_path, units):
         "stock_t0_band_name": None, "stock_y_band_name": None,
         "units": units,
     }
-
-
-def _add_starr_v1_params(add, matching=True):
-    """Parameters introduced for STARR v1.0 (appended, so older .atbx bindings by
-    name keep working)."""
-    if matching:
-        add("matching_spec_json", "Matching specification JSON (overrides the default pre-registered spec)", "DEFile", optional=True)
-        add("registered_spec_json", "Registered matching_specification.json to enforce (no spec search)", "DEFile", optional=True)
-    add("previous_monitoring_year", "Previous monitoring year (blank = T0, first verification)", "GPLong", optional=True)
-    add("phase1_exception", "Phase 1 exception §7.3.7.3(a) (arid/high-latitude/high-elevation: Phase 2 up to Year 9)", "GPBoolean", False, optional=True)
-    add("carbon_model_rmse_tC_ha", "Carbon model RMSE vs independent validation (tC/ha) — STARR 36", "GPDouble", optional=True)
-    add("carbon_model_prediction_se", "OR: model prediction SE of the mean rate (tC/ha/yr)", "GPDouble", optional=True)
-    add("carbon_model_bias_tC_ha", "Carbon model mean bias (tC/ha) — STARR 2", "GPDouble", optional=True)
-    add("carbon_model_bias_se_tC_ha", "SE of the carbon model bias (tC/ha)", "GPDouble", optional=True)
-    add("luc_map_overall_accuracy", "LUC map overall accuracy (0-1) — §15.10", "GPDouble", optional=True)
-    add("ra_cloud_cover_pct", "Cloud cover over the Reference Area (%) — §15.10", "GPDouble", optional=True)
-    add("diagnostic_run", "Diagnostic run (allows missing tenure / model error; outputs flagged NON-COMPLIANT)", "GPBoolean", False, optional=True)
 
 
 def _apply_starr_v1_env(val, sval, matching=True):
@@ -873,8 +931,10 @@ def _write_reference_boundary(arcpy, gio, srb, df, donor_df, proj_df, out_dir, m
         core_weight_pct=(float(core_weight_pct) if core_weight_pct else None))
     srb.print_summary(res)
     info = res["info"]
-    info["leakage_monitoring_zone"] = ("excluded only if LMZ_ASSET was set in the GEE export "
-                                       "or removed by the donor shapefile filters: confirm in the PDD")
+    info["leakage_monitoring_zone"] = (
+        "donor exclusion layer applied in Step 01: confirm in the PDD that it holds the Leakage Monitoring Zone"
+        if meta.get("donor_exclusions_applied") else
+        "no donor exclusion layer in Step 01: the Leakage Monitoring Zone is still in the donor pool (A1.2.2)")
     start = meta.get("t0_year")
     # Field names within the 10 characters of a shapefile.
     attrs = {"project": project_name, "run_id": run_id, "area_ha": info["total_ha"],
@@ -904,59 +964,81 @@ def _write_reference_boundary(arcpy, gio, srb, df, donor_df, proj_df, out_dir, m
     return info
 
 
-def _apply_donor_filters(arcpy, gio, donor_df, proj_df, fnf, eligible, extent_km, messages):
-    """
-    Optional donor spatial filters, arcpy-native (point-in-polygon via a temp
-    in-memory point FC + Select Layer By Location). Skipped (with a message) when
-    no shapefile is given — the GEE export already clips the donor to the
-    ecoregion∩buffer∩eligible area, so these are additional, conservative filters.
-    """
+def _clip_donor_extent(arcpy, donor_df, proj_df, extent_km):
+    """Donor pixels within extent_km of the bounding box of the Activity Area."""
     import numpy as np
-    masks = [(fnf, "FNF"), (eligible, "eligible")]
-    active = [(shp, tag) for shp, tag in masks if shp]
-    # donor extent (km) around the PA bounding box
-    if extent_km and str(extent_km).lower() != "full":
-        try:
-            km = float(extent_km)
-            lon0, lon1 = proj_df["lon"].min(), proj_df["lon"].max()
-            lat0, lat1 = proj_df["lat"].min(), proj_df["lat"].max()
-            dlat = km / 111.0
-            dlon = km / (111.0 * max(0.1, np.cos(np.deg2rad((lat0 + lat1) / 2.0))))
-            keep = (donor_df["lon"].between(lon0 - dlon, lon1 + dlon)
-                    & donor_df["lat"].between(lat0 - dlat, lat1 + dlat))
-            n0 = len(donor_df); donor_df = donor_df[keep].reset_index(drop=True)
-            arcpy.AddMessage(f"  Donor extent {km:g} km: {n0:,} -> {len(donor_df):,}")
-        except Exception as e:
-            arcpy.AddWarning(f"  Donor extent filter skipped: {e}")
-    if not active:
-        arcpy.AddMessage("  Donor shapefile filters: none provided (relying on GEE pre-clip).")
+    if not extent_km or str(extent_km).lower() == "full":
         return donor_df
-    for shp, tag in active:
-        try:
-            donor_df = _mask_points_by_polygon(arcpy, donor_df, shp, tag)
-        except Exception as e:
-            arcpy.AddWarning(f"  {tag} filter skipped ({e}); relying on GEE pre-clip.")
-    return donor_df
+    km = float(extent_km)
+    lon0, lon1 = proj_df["lon"].min(), proj_df["lon"].max()
+    lat0, lat1 = proj_df["lat"].min(), proj_df["lat"].max()
+    dlat = km / 111.0
+    dlon = km / (111.0 * max(0.1, np.cos(np.deg2rad((lat0 + lat1) / 2.0))))
+    keep = (donor_df["lon"].between(lon0 - dlon, lon1 + dlon) & donor_df["lat"].between(lat0 - dlat, lat1 + dlat))
+    arcpy.AddMessage(f"  Donor distance {km:g} km: {len(donor_df):,} -> {int(keep.sum()):,} pixels")
+    return donor_df[keep].reset_index(drop=True)
 
 
-def _mask_points_by_polygon(arcpy, donor_df, shp, tag):
-    """Keep donor rows whose (lon,lat) fall inside the polygon shapefile."""
-    import numpy as np
-    tmp = "in_memory/_starr_donor_pts"
-    if arcpy.Exists(tmp):
-        arcpy.management.Delete(tmp)
-    sr = arcpy.SpatialReference(4326)
-    arcpy.management.CreateFeatureclass("in_memory", "_starr_donor_pts", "POINT",
-                                        spatial_reference=sr)
-    arcpy.management.AddField(tmp, "row_id", "LONG")
-    with arcpy.da.InsertCursor(tmp, ["SHAPE@XY", "row_id"]) as cur:
-        for i, (lon, lat) in enumerate(donor_df[["lon", "lat"]].itertuples(index=False)):
-            cur.insertRow([(float(lon), float(lat)), i])
-    lyr = arcpy.management.MakeFeatureLayer(tmp, "_starr_donor_lyr").getOutput(0)
-    arcpy.management.SelectLayerByLocation(lyr, "WITHIN", shp)
-    keep_ids = {r[0] for r in arcpy.da.SearchCursor(lyr, ["row_id"])}
-    n0 = len(donor_df)
-    donor_df = donor_df.iloc[sorted(keep_ids)].reset_index(drop=True)
-    arcpy.AddMessage(f"  {tag} filter: {n0:,} -> {len(donor_df):,}")
-    arcpy.management.Delete(tmp)
-    return donor_df
+def _layer_list(param):
+    """Layers of a multi-value field (paths with spaces come between quotes)."""
+    text = param.valueAsText
+    return [t.strip().strip("'\"") for t in text.split(";") if t.strip()] if text else []
+
+
+def _catalog_path(arcpy, layer):
+    try:
+        return arcpy.Describe(layer).catalogPath
+    except Exception:
+        return layer
+
+
+def _dissolve_layers(arcpy, layers, raster, wkt, out_shp, group):
+    """One dissolved polygon shapefile, in the CRS of the raster, from one or more layers."""
+    sr = arcpy.Describe(raster).spatialReference
+    if sr is None or sr.name in ("", "Unknown"):
+        sr = arcpy.SpatialReference()
+        sr.loadFromString(wkt)
+    parts = []
+    with arcpy.EnvManager(outputCoordinateSystem=sr, overwriteOutput=True, addOutputsToMap=False):
+        for i, layer in enumerate(layers):
+            d = arcpy.Describe(layer)
+            if d.shapeType != "Polygon":
+                raise RuntimeError(f"{group}: '{layer}' is not a polygon layer ({d.shapeType}).")
+            if d.spatialReference.name in ("", "Unknown"):
+                raise RuntimeError(f"{group}: '{layer}' has no coordinate system. Set it with Define Projection.")
+            copy = f"memory/starr_excl_{i}"
+            arcpy.management.CopyFeatures(layer, copy)
+            arcpy.management.RepairGeometry(copy, "DELETE_NULL")
+            parts.append(copy)
+            arcpy.AddMessage(f"  {group}: {layer}")
+        merged = parts[0]
+        if len(parts) > 1:
+            merged = "memory/starr_excl_merged"
+            arcpy.management.Merge(parts, merged)
+            parts.append(merged)
+        arcpy.management.Dissolve(merged, out_shp, multi_part="MULTI_PART")
+    for f in parts:
+        arcpy.management.Delete(f)
+
+
+def _exclude(arcpy, gio, excl, df, layers, raster, meta, pixel_ha, out_dir, name, group, keep_inside=False):
+    """Remove the pixels inside the dissolved layers (or keep only them, for the eligible land)."""
+    import shutil as _sh, tempfile as _tf
+    tmpd = _tf.mkdtemp(prefix="starr_shp_")            # short path, then move (Windows long paths)
+    try:
+        shp = os.path.join(tmpd, name + ".shp")
+        _dissolve_layers(arcpy, layers, raster, meta["crs"], shp, group)
+        inside = excl.pixels_inside(df, meta["pixel_size"], lambda *grid: gio.burn_polygons(shp, *grid))
+        if keep_inside:
+            arcpy.AddMessage(f"  {group}: {int(inside.sum()):,} of {len(df):,} donor pixels kept")
+            if not inside.any():
+                raise RuntimeError(f"{group}: no donor pixel is inside the layer.")
+            out = df.loc[inside].reset_index(drop=True)
+        else:
+            out, audit = excl.remove_inside(df, inside, group, meta["pixel_size"], pixel_ha)
+            for w in audit["warnings"]:
+                arcpy.AddWarning("  " + w)
+        _move_shp_from_temp(arcpy, tmpd, name, out_dir)
+    finally:
+        _sh.rmtree(tmpd, ignore_errors=True)
+    return out

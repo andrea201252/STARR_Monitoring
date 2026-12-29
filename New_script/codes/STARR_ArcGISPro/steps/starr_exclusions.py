@@ -47,11 +47,12 @@ def pixels_inside(df, pixel_size, burn):
     return mask[row, col] > 0
 
 
-def remove_inside(df, inside, group, pixel_size):
-    """Drop the pixels inside the exclusion polygon and report the effect."""
+def remove_inside(df, inside, group, pixel_size, pixel_ha=None):
+    """Drop the pixels inside the exclusion polygon and report the effect.
+    pixel_ha: area of a pixel, needed when the raster is in degrees."""
     n, removed = len(df), int(inside.sum())
     share = removed / n if n else 0.0
-    ha = pixel_size ** 2 / 10_000.0
+    ha = pixel_size ** 2 / 10_000.0 if pixel_ha is None else float(pixel_ha)
     print(f"    {group}: {removed:,} of {n:,} pixels removed ({100 * share:.1f} %, {removed * ha:,.0f} ha)")
     warnings = []
     if removed == 0:

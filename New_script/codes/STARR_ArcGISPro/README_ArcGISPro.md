@@ -45,12 +45,12 @@ downstream number is produced by the unchanged Step 05 code.
   that are **always present**: numpy, pandas, scipy, matplotlib, GDAL/osgeo.
 - **pyproj is NOT required.** Coordinate reprojection uses GDAL/osr (always
   present with GDAL); pyproj is only a fallback if it happens to be importable.
-  If a covariate raster has no embedded CRS, the tool falls back to the **FNF
-  shapefile's CRS**.
+  If a covariate raster has no embedded CRS, the tool falls back to the CRS of the
+  exclusion layers.
 - **scikit-learn is NOT required.** The propensity model (logistic regression by
   IRLS) and the matching are written in numpy/scipy.
-- No extension is required (the default donor point-in-polygon filter uses core arcpy).
-- The GEE covariate/AGB GeoTIFFs (produced by the unchanged `Covariate_Extraction.js`).
+- No extension is required.
+- The covariate GeoTIFFs of `Covariate_Extraction.js` (v12) and, for Step 05, the biomass GeoTIFFs.
 
 ## Logs
 
@@ -62,41 +62,24 @@ even after the dialog closes.
 ## Install
 
 1. Copy the whole `STARR_ArcGISPro/` folder somewhere stable (keep
-   `STARR_SEMDB.pyt`, `starr_geo_io.py` and the `steps/` folder together).
+   `STARR_SEMDB.pyt`, the two `.pyt.xml` files, `starr_geo_io.py`, `starr_tool_help.py` and the
+   `steps/` folder together).
 2. In ArcGIS Pro: **Catalog** ▸ right-click **Toolboxes** ▸ *Add Toolbox* ▸ pick
    `STARR_SEMDB.pyt`.
 3. Open **STARR SEMDB Baseline (Steps 01-05)**.
 
-## Inputs (tool dialog — mirrors the Colab §1 form)
+## Inputs and tooltips
 
-| Field | Notes |
-|---|---|
-| Project name / Run ID | appear in every output / JSON |
-| Project covariate raster | `covariates_project_*.tif` from GEE (multi-band) |
-| Donor covariate raster | `covariates_donor_*.tif` from GEE (multi-band) |
-| Output folder | outputs go to `<folder>/STARR_outputs/<run_id>/…` |
-| FNF / Eligible shapefile | optional donor spatial filters |
-| Donor extent (km) | `full` or 5/10/20/30 around the PA edge |
-| Matching ratio k | PSM with replacement, up to k controls per activity pixel (weights 1/k). Part of the pre-registered spec |
-| PS candidates | nearest logit-PS candidates screened per activity pixel |
-| Donor sample cap | 0 = use all donors |
-| T0 / monitoring year, Phase 2 start, project area (ha) | Step 05. Phase 2 start ≤ Year 4 (≤ Year 9 only with the §7.3.7.3(a) exception box) |
-| Previous monitoring year | blank for the first verification (= T0); otherwise the previous verification year |
-| Carbon model RMSE (or prediction SE), bias and its SE | **Required** (STARR 36): model prediction error goes into the SE of ΔC_ref; a significant bias is corrected |
-| LUC map accuracy, RA cloud cover | §15.10 checks (> 85 %, < 20 %) |
-| Matching specification JSON / Registered spec | optional overrides of the default spec; the registered file is enforced (no spec search) |
-| Diagnostic run | lets the tool run without tenure data or model error; outputs are flagged NON-COMPLIANT |
-| AGB rasters (control/project × T0/Y) + units | Step 05 (`AGB_Mg_ha` or `tC_ha`) |
-| Root:shoot ratio R, carbon fraction CF | Step 05 carbon conversion: C = AGB × CF × (1+R). Set **R = 0** if the raster already includes roots or is already total carbon. |
+Every field has a tooltip (the **i** next to it) with its purpose and what to load. Warnings and errors
+appear next to the fields before the run, for example when the donor exclusions or a biomass raster are
+missing. Each step starts with a line that says what it does and what to check.
 
-## Output folder & Windows long paths
+The texts are in `starr_tool_help.py`. After changing a text or a field run `python make_tool_help.py`
+(any Python): it rewrites the `.pyt.xml` files read by ArcGIS Pro.
 
-The output folder you pick **is** the run root; the tool writes
-`<output folder>/<run id>/01_extract`, `…/02_matching`, … directly under it (no
-extra `STARR_outputs` level). Deep shared-drive folders (e.g. `G:\Drive
-condivisi\…`) plus a long run id can exceed the Windows 260-character path limit;
-the tool automatically switches to Windows extended-length paths (`\\?\`) so this
-no longer fails. If you still hit a path error, pick a shorter output folder.
+Exclusions: *Donor exclusions* and *Activity Area exclusions* take one or more polygon layers of the land
+to **remove**. They are dissolved into one polygon, saved in `01_extract/`. Activity Area pixels are always
+removed from the donor pool. Layers of land to keep, such as `FNF18_fullBuffer`, do not go there.
 
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
 (`WRB2_CODE`, `SOC_g_kg`, `NDVI_t0`, `elevation`, `slope_deg`, `dist_roads_km`,
@@ -138,7 +121,7 @@ lock. Method and limits: section 10.0 of the repository README.
    Period). Point it at the run folder + the stock rasters of the previous and
    current monitoring dates.
 
-## Status & known limits (ArcGIS build v0.2)
+## Status & known limits (ArcGIS build v0.3)
 
 - The **statistical results match the Colab pipeline by construction** (same
   modules). Validated offline: pixel-grid/coordinate math identical to Step 01;
@@ -146,9 +129,5 @@ lock. Method and limits: section 10.0 of the repository README.
   KNN + K:1) verified; **conservative block-based CI works** (via pyproj, no rasterio).
 - **Needs a first run inside ArcGIS Pro** to validate the arcpy/GDAL calls on your
   machine (I cannot run arcpy offline). Send me any `arcpy`/GDAL message and I fix it.
-- The optional **donor shapefile filter** uses an arcpy point-in-polygon on a
-  temporary point layer; for very large donor pools prefer the GEE pre-clip
-  (ecoregion ∩ buffer ∩ eligible) already applied at export, plus the `Donor
-  extent (km)` box.
 - **Covariate extraction stays raster-based** (GEE). Moving the covariate
   generation itself into ArcGIS was intentionally left out of scope.

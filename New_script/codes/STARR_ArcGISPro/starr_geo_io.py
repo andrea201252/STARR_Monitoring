@@ -288,7 +288,7 @@ def make_lonlat_projector(srs_wkt, is_geographic):
 
 
 def vector_srs_wkt(path):
-    """CRS (WKT) of a vector dataset (e.g. the FNF shapefile), via OGR. None if
+    """CRS (WKT) of a vector dataset (e.g. an exclusion layer), via OGR. None if
     unavailable. Used as a fallback CRS when a covariate raster has no embedded
     CRS."""
     if not _HAS_GDAL or not path:
@@ -304,6 +304,19 @@ def vector_srs_wkt(path):
         return None
 
 
+def burn_polygons(shp, x_origin, y_origin, pixel_size, n_rows, n_cols):
+    """0/1 mask of a polygon shapefile on a north-up grid; a pixel is 1 when its centre is
+    inside a polygon. The shapefile must be in the CRS of the grid."""
+    _require_gdal()
+    src = ogr.Open(str(shp))
+    ras = gdal.GetDriverByName("MEM").Create("", int(n_cols), int(n_rows), 1, gdal.GDT_Byte)
+    ras.SetGeoTransform((float(x_origin), float(pixel_size), 0.0, float(y_origin), 0.0, -float(pixel_size)))
+    gdal.RasterizeLayer(ras, [1], src.GetLayer(0), burn_values=[1])
+    mask = ras.GetRasterBand(1).ReadAsArray()
+    src = ras = None
+    return mask
+
+
 def read_covariate_raster_to_df(path, tile_name=None, fallback_srs_wkt=None):
     """
     High-level: GeoTIFF covariate stack → (df, band_names, meta) with the exact
@@ -311,7 +324,7 @@ def read_covariate_raster_to_df(path, tile_name=None, fallback_srs_wkt=None):
     ndvi_year_cols, crs, pixel_size.
 
     fallback_srs_wkt : if the raster has NO embedded CRS, assume this one
-    (e.g. the FNF shapefile's CRS) so the pixels can still be georeferenced.
+    (e.g. the CRS of an exclusion layer) so the pixels can still be georeferenced.
     """
     stack, names, gt, srs_wkt, is_geo, px = read_raster_stack(path)
     if (not srs_wkt) and fallback_srs_wkt:
