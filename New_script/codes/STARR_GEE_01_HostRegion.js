@@ -14,11 +14,9 @@
 //   Drive  donor_area_<RUN_ID>.shp       ONE feature, for maps and the PDD
 // ============================================================
 
-// Path of the settings script, e.g. 'users/<owner>/<repo>:STARR/00_Settings'
-var SETTINGS_PATH = '';
-
-if (SETTINGS_PATH === '') throw new Error('Set SETTINGS_PATH to the path of your 00_Settings script.');
-var S = require(SETTINGS_PATH).settings;
+// Settings script of the project. The Code Editor wants the path written HERE, as text inside
+// require(): change it when the Settings script has another path.
+var S = require('users/UI_Applicability/Tools:GoldStandard_STARR/Settings').settings;
 
 // The shapefile is drawn on cells of this size: with 30 m edges one single feature would be too
 // large for Earth Engine. A cell is kept only when ALL its 30 m pixels are donor, so no forest is

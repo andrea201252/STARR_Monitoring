@@ -92,7 +92,7 @@ PARAM_HELP = {
                                 "(§15.10). Empty = the report asks for it.",
     "ra_cloud_cover_pct": "Cloud cover (%) of the images over the Reference Area. STARR asks for less than 20 "
                           "(§15.10). Empty = the report asks for it.",
-    "diagnostic_run": "Tick only for tests, when some data are still missing (tenure, model error). The outputs are "
+    "diagnostic_run": "Tick only for tests, when some data are still missing (e.g. the model error). The outputs are "
                       "marked NON-COMPLIANT and cannot be used for crediting.",
     # ── tool 2 ──
     "run_folder": "Folder of a run already locked. It must hold 03_twin_test and 04_reference_area. The tool checks "

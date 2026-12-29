@@ -956,7 +956,7 @@ def run_reference_area_lock(base_dirs=None, output_dir=None, passed_df=None, met
             "STARR §7.3.4.7 / A1.3.3: matches failing the balance tests are invalid. Revise the "
             "pre-registered design before examining outcomes, or declare Track 1 unsuitable.")
     if matching_summary.get("compliance_issues"):
-        print(f"    WARNING — diagnostic run, non-compliant items: {matching_summary['compliance_issues']}")
+        print(f"    WARNING — items to document for STARR v1.0: {matching_summary['compliance_issues']}")
     twin_compliant = twin_report.get("twin_test_compliant", None)
     if twin_compliant is not True:
         raise RuntimeError(

@@ -9,8 +9,8 @@
 // they are applied in the notebook / ArcGIS tool as one dissolved shapefile for the donor and
 // one for the Activity Area.
 //
-// Save this file in the Code Editor and write its path in SETTINGS_PATH of scripts 01 and 02,
-// e.g. 'users/<owner>/<repo>:STARR/00_Settings'.
+// Save this file in the Code Editor. Scripts 01 and 02 load it with require('<path>'): when you
+// save it under another path, change that line in both scripts.
 // ============================================================
 
 // ── 1. PROJECT ──
@@ -38,9 +38,6 @@ var LULC_GROUPS   = [
   { group: 3, codes: [1] },   // forest (always 1)
   { group: 4, codes: [3] }    // shrubland          (2 = settlements: dropped)
 ];
-// Tenure (Table 11): a layer, or ONE documented regime for the whole host region.
-var TENURE_ASSET            = '';
-var TENURE_DECLARED_UNIFORM = '';                     // e.g. 'Communal (customary)'
 
 // ── 3. HOST REGION ──
 var ECOREGION_NAMES = ['Southern Congolian forest-savanna'];        // RESOLVE 2017, ECO_NAME
@@ -60,7 +57,7 @@ exports.settings = {
   PROJECT_NAME: PROJECT_NAME, RUN_ID: RUN_ID, T0_YEAR: T0_YEAR, START_DATE: START_DATE,
   ASSET_FOLDER: ASSET_FOLDER, PROJECT_ASSET: PROJECT_ASSET,
   LULC_T0_ASSET: LULC_T0_ASSET, LULC_T0_YEAR: LULC_T0_YEAR, LULC_T0_TYPE: LULC_T0_TYPE,
-  LULC_GROUPS: LULC_GROUPS, TENURE_ASSET: TENURE_ASSET, TENURE_DECLARED_UNIFORM: TENURE_DECLARED_UNIFORM,
+  LULC_GROUPS: LULC_GROUPS,
   ECOREGION_NAMES: ECOREGION_NAMES, COUNTRY_NAME: COUNTRY_NAME, HOST_BUFFER_KM: HOST_BUFFER_KM,
   EXPORT_FOLDER: EXPORT_FOLDER, EXPORT_CRS: EXPORT_CRS, SCALE_M: SCALE_M,
   // Written by script 01, read by script 02

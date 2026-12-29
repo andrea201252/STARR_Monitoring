@@ -44,7 +44,7 @@ from scipy import stats
 
 METHODOLOGY_REF = "GS4GG PAA M400-20 STARR v1.0 (23/12/2026), Track 1 SEMDB (Section 7.3.4, Annex 1)"
 SPEC_FILENAME = "matching_specification.json"
-SPEC_VERSION = "starr-v1.0-track1-spec-3"
+SPEC_VERSION = "starr-v1.0-track1-spec-4"
 
 # ════════════════════════════════════════════════════════════════════════
 # DEFAULT PRE-REGISTERED SPECIFICATION
@@ -101,7 +101,9 @@ DEFAULT_SPEC = {
         "order_seed": 42,                        # used only without replacement
         "missing_data": "complete_case_on_ps_covariates_and_mandatory_covariates",
         "categorical_exact": ["texture_class", "tenure", "ecoregion", "woody_class"],
-        "tenure_required": True,                 # Table 11: same Tenure Status
+        # Tenure is not extracted (Andrea, 2026-12-29): matched exactly only when a tenure band exists.
+        # Without it the run goes on and records "tenure_not_matched (Table 11)". True = stop instead.
+        "tenure_required": False,
         "tenure_declared_uniform": False,        # True only if PDD shows donor pool restricted to the same tenure upstream
         "pair_tolerances": {"elevation": 200.0, "slope_deg": 10.0},   # Table 11
         "texture_fallback_allowed": False,       # Table 11: texture shall match

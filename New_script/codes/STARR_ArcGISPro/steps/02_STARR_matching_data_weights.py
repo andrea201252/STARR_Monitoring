@@ -44,7 +44,7 @@ MANUAL PARAMETERS (environment variables survive the runner's module reloads):
   STARR_N_DONOR_SAMPLE        donor cap (spec.donor_pool.donor_cap_n); none/all/0 = all
   STARR_SPEC_PATH             JSON file overriding DEFAULT_SPEC
   STARR_REGISTERED_SPEC       registered matching_specification.json to enforce
-  STARR_DIAGNOSTIC_RUN        1 = allow running without tenure data (outputs flagged non-compliant)
+  STARR_DIAGNOSTIC_RUN        1 = exploratory run (outputs flagged non-compliant)
 Changing any of these changes the specification hash: decide them BEFORE
 examining outcomes.
 """
@@ -815,7 +815,8 @@ def run_matching_step(base_dirs=None, output_dir=None,
                 "matching.tenure_declared_uniform=true in the specification JSON (document in PDD); "
                 "(c) diagnostic only: STARR_DIAGNOSTIC_RUN=1 (outputs flagged non-compliant).")
         else:
-            tenure_note = "tenure_required=False in the specification."
+            tenure_note = ("not matched: no tenure band. Table 11 asks for the same tenure status, "
+                           "show it in the PDD with other evidence")
             compliance_issues.append("tenure_not_matched (Table 11)")
     else:
         tenure_note = f"exact match on '{tenure_col}'"

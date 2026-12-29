@@ -16,7 +16,6 @@
 //   Elevation / slope (SRTM)                           elevation, slope_deg   ±200 m / ±10° + SMD
 //   Mean annual precipitation (WorldClim)              precip_mm_yr     SMD
 //   Level-3 ecoregion (RESOLVE ECO_ID)                 ecoregion        exact
-//   Tenure status (project layer)                      tenure           exact
 //   NDVI of the 5 years before the start date          NDVI_YYYY        equivalence (Table 11)
 //   NDVI, 2-year composites over the 10 years before   NDVI2_YYYY       pre-trend test (Step 03)
 //   Latest pre-start NDVI                              NDVI_t0          PS + SMD
@@ -26,6 +25,9 @@
 //     x canopy-height class, GLAD 30 m by default)
 //   Additional (OFF by default since v11): soil carbon     SOC_g_kg   SMD
 //   Distance to roads: REMOVED (Andrea, 2026-12-29)
+//
+// CHANGED ON 2026-12-29 (Andrea): no tenure band, scenes with at most 20% cloud, no Landsat 9.
+//   Table 11 still asks for the same tenure status: show it in the PDD with other evidence.
 //
 // NEW IN v11 (thread "Rivedere la pipeline e testarla su dati reali", 2026-12-28):
 //   - Pre-trend test over PRETREND_YEARS = 10 pre-start years, one 2-year composite every
@@ -40,15 +42,13 @@
 //   - Precipitation is checked through SMD < 0.1 only (Table 11).
 //   - Canopy height from GLAD 30 m by default (CHM_SOURCE): Meta 1 m aggregated on the fly
 //     cost ~10^5 EECU-s on a 9,000 km2 buffer.
-//   - SOC OFF by default, distance to roads removed (not in Table 11); TENURE_DECLARED_UNIFORM for
-//     host regions with one documented regime and no tenure layer.
-//   - Landsat 9 on, scene cloud filter 70% (pixel QA masks the clouds), QA cirrus and
-//     dilated-cloud bits masked.
+//   - SOC OFF by default, distance to roads removed (not in Table 11).
+//   - QA cirrus and dilated-cloud bits masked.
 //
 // NEW IN v10:
 //   - START_DATE: no covariate uses images acquired on or after the activity start
 //     date (A1.3.1). NDVI_t0 used to be the season AFTER 1 January of T0.
-//   - New bands: tenure, ecoregion, TEXTURE_USDA, woody_class, canopy_height_m
+//   - New bands: ecoregion, TEXTURE_USDA, woody_class, canopy_height_m
 //   - Data-source table and run parameters exported as CSV (A1.4.1)
 //   - Fixed 30 m grid and explicit nodata value in the exported rasters (A1.1.2)
 //   - The console ends with the list of inputs that are still missing
@@ -59,12 +59,10 @@
 // 0. USER INPUTS
 // ────────────────────────────────────────────────────────────
 
-// Path of the settings script, e.g. 'users/<owner>/<repo>:STARR/00_Settings'. Project values are
-// set there, once; the options below are methodological and rarely change.
-var SETTINGS_PATH = '';
-
-if (SETTINGS_PATH === '') throw new Error('Set SETTINGS_PATH to the path of your 00_Settings script.');
-var S = require(SETTINGS_PATH).settings;
+// Settings script of the project. The Code Editor wants the path written HERE, as text inside
+// require(): change it when the Settings script has another path.
+var S = require('users/UI_Applicability/Tools:GoldStandard_STARR/Settings').settings;
+// Project values are set there, once; the options below are methodological and rarely change.
 function setting(name, dflt) { return S[name] !== undefined ? S[name] : dflt; }
 print('Project: ' + S.PROJECT_NAME + ' | run: ' + S.RUN_ID);
 
@@ -92,23 +90,6 @@ var SCALE_M     = S.SCALE_M;
 
 var RUN_ID        = S.RUN_ID;
 var EXPORT_FOLDER = S.EXPORT_FOLDER;
-
-// ── TENURE (Table 11: matched units share the same Tenure Status) ──
-// Project-specific layer covering the Activity Area AND the donor search zone.
-// Polygons: TENURE_PROPERTY holds one of the values in TENURE_CLASSES. The band is a
-// sum of 1, 2, 4, ... (order of the list), so land under two regimes gets its own
-// value (e.g. Communal + Private = 3). Pixels without tenure information are dropped.
-// Image: set TENURE_IS_IMAGE = true; integer class codes in the first band, 0 = unknown.
-var TENURE_ASSET    = setting('TENURE_ASSET', '');
-var TENURE_IS_IMAGE = setting('TENURE_IS_IMAGE', false);
-var TENURE_PROPERTY = setting('TENURE_PROPERTY', 'tenure');
-var TENURE_CLASSES  = setting('TENURE_CLASSES', ['Communal', 'Private', 'State']);
-// Without a tenure layer (the usual case in rural Africa): when the whole host region is under
-// ONE documented regime (e.g. customary/communal land), declare it here. No band is exported;
-// concessions, protected areas and private titles must be in the donor exclusion shapefile,
-// the regime documented with legal sources and community consultation, and Step 02 run with
-// matching.tenure_declared_uniform = true in the specification JSON. Confirm with the VVB.
-var TENURE_DECLARED_UNIFORM = setting('TENURE_DECLARED_UNIFORM', '');   // e.g. 'Communal (customary)'; '' = not declared
 
 // ── LAND COVER AND WOODY STRUCTURE STRATUM (before the start date) ──
 // (§7.3.4.4, §7.3.4.6, Table 11, A1.1.2, A1.3.4)
@@ -213,9 +194,10 @@ var SOC_ASSET             = setting('SOC_ASSET', '');
 var WATER_OCCURRENCE_THRESHOLD = 60;
 
 
-// Scene-level filter only: clouds are masked per pixel with QA_PIXEL. 10% left too few
-// scenes in the rainy season.
-var CLOUD_COVER_MAX = 70;
+// Scenes above this cloud cover (%) are not used; in the others clouds are masked per pixel with
+// QA_PIXEL. With 20% few scenes are left in the rainy season: check the number of scenes per year
+// printed in the Console before the export.
+var CLOUD_COVER_MAX = 20;
 var MIN_VALID_YEARS = 4;
 
 var EXPORT_CRS = S.EXPORT_CRS;   // UTM 34S (Idiofa); Muraca = 'EPSG:32736'
@@ -246,8 +228,8 @@ var NDVI_SEASON         = 'growing';   // 'growing' | 'dry' | 'annual'
 //   'median' (robust), 'p90' (near the peak), 'max' (greenest pixel)
 var NDVI_COMPOSITE_STAT = 'median';    // 'median' | 'p90' | 'max'
 
-// Landsat 8 + 9 (L9 from 2021-10). Same sensor design and Collection 2 scaling.
-var USE_L9 = true;                     // false = only L8 | true = L8 + L9
+// Landsat 8 only. Landsat 9 (from 2021-10) is not used.
+var USE_L9 = false;                    // true = L8 + L9
 // Pre-2013 windows (e.g. Idiofa, start 2018, 10 pre-trend years back to 2008): Landsat 5 TM
 // and Landsat 7 ETM+ C2 L2, harmonised to OLI with Roy et al. (2016) OLS coefficients
 // (ETM+ -> OLI; TM treated as ETM+). Used only before LEGACY_LANDSAT_END, i.e. where L8 is
@@ -553,42 +535,6 @@ var ecoregion = ee.Image(0).float()
   .rename('ecoregion').toFloat().clip(hostGeom);
 
 
-
-// ────────────────────────────────────────────────────────────
-// 5b. TENURE
-// ────────────────────────────────────────────────────────────
-
-var tenure = null;
-var tenureLegend = '';
-if (TENURE_ASSET !== '') {
-  if (TENURE_IS_IMAGE) {
-    tenure = ee.Image(TENURE_ASSET).select([0]);
-    tenureLegend = 'class codes of the source image';
-  } else {
-    var tenureFc = ee.FeatureCollection(TENURE_ASSET).filterBounds(hostGeom);
-    tenure = ee.Image(0).int();
-    TENURE_CLASSES.forEach(function (name, i) {
-      var code = 1 << i;
-      tenure = tenure.add(ee.Image(0).int()
-        .paint(tenureFc.filter(ee.Filter.eq(TENURE_PROPERTY, name)), code));
-      tenureLegend += (i ? ', ' : '') + code + ' = ' + name;
-    });
-    tenureLegend += '; sums = overlapping regimes';
-    print('Tenure values in the layer (all must be in TENURE_CLASSES):',
-          tenureFc.aggregate_histogram(TENURE_PROPERTY));
-  }
-  tenure = tenure.selfMask().rename('tenure').toFloat().clip(hostGeom);
-  print('Tenure legend:', tenureLegend);
-} else if (TENURE_DECLARED_UNIFORM !== '') {
-  gap('Tenure declared uniform over the host region: "' + TENURE_DECLARED_UNIFORM + '". Document it ' +
-      '(legal sources, community consultation), mask concessions and titled land, set ' +
-      'matching.tenure_declared_uniform = true for Step 02 and confirm with the VVB (Table 11).');
-} else {
-  gap('TENURE_ASSET is empty: no tenure band. Table 11 requires the same Tenure Status, ' +
-      'and Step 02 stops without it. If the host region has one regime, set TENURE_DECLARED_UNIFORM.');
-}
-
-
 // ────────────────────────────────────────────────────────────
 // 5c. LAND USE, WOODY VEGETATION TYPE AND STRUCTURE (before the start date)
 // ────────────────────────────────────────────────────────────
@@ -764,7 +710,7 @@ print('Pre-trend NDVI bands:', PRETREND_FROM_ANNUAL
 // validCovMask requires:
 //   - valid NDVI (at least MIN_VALID_YEARS cloud-free years)
 //   - valid elevation, slope, precip, soil (WRB2, texture), ecoregion and, when
-//     exported, tenure, woody_class, canopy height, SOC
+//     exported, woody_class, canopy height, SOC
 //   - no nodata/null data
 //
 // Note: a missing NDVI year or period is exported as nodata and kept by Step 01 (v11);
@@ -788,7 +734,7 @@ var covStackCore = ndviT0
 
   .addBands(ndviAnnualValidCount)
   .addBands(pixelAreaHa);
-[ndviPeriodStack, soc, tenure, woodyClass, landcoverFine, chmMean].forEach(function (img) {
+[ndviPeriodStack, soc, woodyClass, landcoverFine, chmMean].forEach(function (img) {
   if (img !== null) covStackCore = covStackCore.addBands(img);
 });
 covStackCore = covStackCore.updateMask(studyArea).toFloat();
@@ -827,7 +773,6 @@ var VALIDITY_CHECKS = [
 ];
 if (ndviPeriodEnoughData !== null) VALIDITY_CHECKS.push({ name: 'NDVI_periods>=' + MIN_VALID_PERIODS, mask: ndviPeriodEnoughData });
 if (soc !== null)          VALIDITY_CHECKS.push({ name: 'SOC_g_kg',        mask: soc.mask() });
-if (tenure !== null)       VALIDITY_CHECKS.push({ name: 'tenure',          mask: tenure.mask() });
 if (woodyClass !== null)   VALIDITY_CHECKS.push({ name: 'woody_class',     mask: woodyClass.mask() });
 
 var validCovMask = VALIDITY_CHECKS.reduce(function (acc, c) {
@@ -1028,9 +973,6 @@ var sourceRows = ndviYears.map(function (n) {
 if (soc !== null) sourceRows.push(source('SOC_g_kg', 'continuous', 'to be completed',
   SOC_ASSET !== '' ? SOC_ASSET : 'SOC image of the GEE Imports: record its asset id',
   'to be completed', 'to be completed', 'Values <= 0 masked', 'Unit is t/ha despite the band name'));
-if (tenure !== null) sourceRows.push(source('tenure', 'exact', 'to be completed', TENURE_ASSET,
-  'to be completed', TENURE_IS_IMAGE ? 'raster' : 'vector', tenureLegend,
-  'Pixels without tenure information are dropped'));
 if (woodyClass !== null) sourceRows.push(WOODY_SOURCE === 'glc_chm'
   ? source('woody_class', 'exact (stratification only)',
       (USE_OWN_LULC ? 'project' : USE_WORLDCOVER ? 'ESA' : 'Zhang et al. 2024') + ' / ' + (CHM_PRECOMPUTED_ASSET ? 'precomputed CHM' : CHM_SOURCES[CHM_SOURCE].label),
@@ -1059,8 +1001,7 @@ var PARAMETERS = {
   ECOREGION_NAMES: ECOREGION_NAMES.join(', '),
   DONOR_ASSET: DONOR_ASSET, LULC_T0_ASSET: [].concat(S.LULC_T0_ASSET).join(' + '),
   LULC_T0_YEAR: S.LULC_T0_YEAR, LULC_T0_TYPE: S.LULC_T0_TYPE,
-  TENURE_ASSET: TENURE_ASSET !== '' ? TENURE_ASSET : 'missing',
-  TENURE_DECLARED_UNIFORM: TENURE_DECLARED_UNIFORM || 'not declared',
+  TENURE: 'not used',
   INCLUDE_SOC: INCLUDE_SOC, CHM_SOURCE: CHM_PRECOMPUTED_ASSET || CHM_SOURCE,
   WOODY_SOURCE: WOODY_SOURCE, LANDCOVER_SOURCE: LANDCOVER_SOURCE, LANDCOVER: LANDCOVER_LABEL,
   WORLDCOVER_MIXED_SHARE: WORLDCOVER_MIXED_SHARE, CHM_ASSET: CHM_ASSET,

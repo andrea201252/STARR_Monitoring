@@ -10,7 +10,7 @@ Google Earth Engine prepares only the donor pool (host region minus forest at T0
 |---|---|---|
 | Matching method | Propensity score matching (logit PS, caliper on the PS scale declared ex ante); Mahalanobis KNN removed | Step 02, §7.3.4.5, A1.3.2 |
 | Pre-registration | Whole matching specification frozen before outcomes (`matching_specification.json` + SHA-256; `STARR_REGISTERED_SPEC` enforces it) | `starr_preregistration.py`, §7.3.3(d), A1.2.1 |
-| Table 11 | Texture, tenure, L3 ecoregion exact; elevation ±200 m; slope ±10°; MAP under SMD < 0.1; pre-activity NDVI equivalence (TOST) + woody structure evidence | Step 02 |
+| Table 11 | Texture, L3 ecoregion exact (tenure only when a tenure band exists); elevation ±200 m; slope ±10°; MAP under SMD < 0.1; pre-activity NDVI equivalence (TOST) + woody structure evidence | Step 02 |
 | Balance | SMD < 0.1 on every continuous covariate; failure → design invalid (no trimming) | Step 02, §7.3.4.7 |
 | Pre-trends | ≥ 5 pre-activity years, slope-equivalence or placebo test with pre-registered margins, serial correlation, effect size | Step 03, §7.3.4.10, A1.3.5 |
 | Donor pool | Host region minus forest at T0 in GEE; Activity Area, Leakage Monitoring Zone, protected areas, mining, other projects removed in Step 01 | GEE script 1, Step 01, §7.3.4.4 |
@@ -346,7 +346,6 @@ Bands written by `New_script/codes/Covariate_Extraction.js` (v12, STARR v1.0):
 | `precip_mm_yr` | mean annual precipitation | SMD |
 | `TEXTURE_USDA` | USDA texture class of the dominant soil (HWSD2) | exact |
 | `WRB2_CODE` | soil group: removes non-soils; gives the texture class only when `TEXTURE_USDA` is missing | - |
-| `tenure` | tenure status, from the project layer | exact |
 | `ecoregion` | RESOLVE `ECO_ID` | exact |
 | `woody_class` | 10 × land-cover group + canopy-height class (1–3). Groups come from `LULC_GROUPS` in Settings: 1 cropland, 3 forest, 4 shrubland, 5 grassland, 8 bare soil | exact |
 | `canopy_height_m` | canopy height, only if the map is older than T0 | SMD |
@@ -528,7 +527,7 @@ Purpose: build the matched reference set required by STARR v1.0 §7.3.4.5 and A1
 
 1. Loads the specification (`DEFAULT_SPEC`, or the JSON in `STARR_SPEC_PATH`). If `STARR_REGISTERED_SPEC` points to the registered specification, any difference stops the run.
 2. Loads Activity Area and donor pixels from Step 01; reads the texture class from `TEXTURE_USDA` (or maps it from `WRB2_CODE` in older rasters).
-3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, and tenure (tenure can only be skipped if declared uniform, or in a diagnostic run).
+3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, and tenure when a band exists (without it the run goes on and records `tenure_not_matched`; it is not recorded if tenure is declared uniform, or in a diagnostic run).
 4. Fits a logistic propensity model (IRLS, numpy/scipy only) on all continuous covariates.
 5. Caliper on the logit PS: `0.2 × pooled SD` (Austin 2011) unless a fixed value is registered.
 6. Matches each Activity Area pixel to its k nearest donors on the logit PS inside exact strata (texture, ecoregion, tenure, woody class), with replacement, and checks elevation ±200 m and slope ±10° pair by pair.
@@ -1214,7 +1213,7 @@ Before running the pipeline:
 [ ] Annual NDVI bands follow the format NDVI_YYYY.
 [ ] DONOR_EXTENT_KM is selected intentionally.
 [ ] START_DATE is set in Covariate_Extraction.js.
-[ ] Tenure layer is available (Table 11 exact match) and set as TENURE_ASSET.
+[ ] Evidence of the same tenure status is ready for the PDD (Table 11): tenure is not extracted from GEE.
 [ ] Leakage Monitoring Zone and donor exclusion layers are set (Step 01 / GEE).
 [ ] The matching specification is reviewed and registered before outcomes are seen.
 [ ] If running Step 05, carbon-stock change data and the carbon-model accuracy (RMSE, bias) are available.

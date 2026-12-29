@@ -12,7 +12,7 @@ equivalence test → reference-area lock (10-year Baseline Validity Period, SHA-
 |---|---|
 | Pre-registered matching spec, frozen with SHA-256; spec search refused (§7.3.3(d), A1.2) | `steps/starr_preregistration.py`, `02_matching/matching_specification.json`, tool fields *Matching specification JSON* / *Registered …* |
 | Propensity-score matching, caliper on logit PS (§7.3.4.5, A1.3.2, footnote 3) | Step 02 |
-| Exact texture, tenure (mandatory), ecoregion; elevation ±200 m, slope ±10° (Table 11) | Step 02 |
+| Exact texture and ecoregion, tenure when a band exists; elevation ±200 m, slope ±10° (Table 11) | Step 02 |
 | SMD < 0.10 for every continuous covariate incl. mean annual precipitation (§7.3.4.7) | Step 02 `SMD_table.csv` |
 | Pre-activity NDVI equivalence (TOST, pre-registered margin) (Table 11) | Step 02 `pre_activity_vegetation_equivalence.json` |
 | Pre-trend slope-equivalence + placebo, no pair trimming (§7.3.4.10, A1.3.5) | Step 03 `twin_test_report.json` |
@@ -83,9 +83,7 @@ removed from the donor pool. Layers of land to keep do not go there.
 
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
 (`WRB2_CODE`, `SOC_g_kg`, `NDVI_t0`, `elevation`, `slope_deg`, `dist_roads_km`,
-`precip_mm_yr`, `NDVI_<year>`, and `tenure` — mandatory under Table 11 unless the
-specification declares the donor pool restricted to the same tenure upstream;
-optional `ecoregion`, `woody_class`). GEE exports these; GDAL reads
+`precip_mm_yr`, `NDVI_<year>`, optional `ecoregion`, `woody_class`). GEE exports these; GDAL reads
 them. If a raster has generic band names, set them once with
 `gdal_edit`/`arcpy` or re-export from GEE with band names.
 
