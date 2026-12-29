@@ -618,7 +618,7 @@ RA_BOUNDARY_CORE_WEIGHT_PCT = None  # None = 95 %
 
 Fix both values before the lock, because the boundary cannot change for 10 years (§7.3.3(a)). STARR v1.0 does not prescribe how to draw the boundary: the method and the two values are a project choice to justify in the PDD. `reference_area_BOUNDARY_sensitivity.csv` reports the area for 250/500/1000 m and 90/95/99 %. `reference_area_BOUNDARY_balance.csv` compares the Activity Area with the matched pixels and with the whole area.
 
-Step 04 needs `donor_pixels_raw` and `project_pixels_raw` of the same run in `01_extract/`. It stops if matched pixels fall outside the donor pool or inside the Activity Area. The Leakage Monitoring Zone is out only if it was excluded upstream (`LMZ_ASSET` in GEE, or `DONOR_EXCLUSION_SHAPEFILES["leakage_monitoring_zone"]` in Step 01); otherwise a warning is printed and written to the manifest.
+Step 04 needs `donor_pixels_raw` and `project_pixels_raw` of the same run in `01_extract/`. It stops if matched pixels fall outside the donor pool or inside the Activity Area. The Leakage Monitoring Zone is out only if it is in `DONOR_EXCLUSIONS` (Step 01); without donor exclusions a warning is printed and written to the manifest.
 
 ---
 
@@ -1093,8 +1093,7 @@ If no extent passes:
 
 ```text
 [ ] check donor eligibility masks;
-[ ] check FNF shapefile;
-[ ] check Eligible_FNF shapefile;
+[ ] check that the exclusion shapefiles hold the land to remove, not the land to keep;
 [ ] check raster alignment;
 [ ] check donor/project covariate overlap;
 [ ] check exact strata and Table 11 tolerances (unmatched_project_pixels.csv);
@@ -1156,7 +1155,8 @@ proj_df, donor_df, meta, out01 = s01.run_extraction(
     base_dirs=[BASE_DIR],
     donor_extent_km=DONOR_EXTENT_KM,
     run_id_base=RUN_ID_BASE,
-    fnf_shapefile=FNF_SHAPEFILE,
+    donor_exclusions=DONOR_EXCLUSIONS,
+    pa_exclusions=PA_EXCLUSIONS,
     eligible_shapefile=ELIGIBLE_SHAPEFILE,
 )
 
@@ -1205,10 +1205,9 @@ Before running the pipeline:
 [ ] Project raster exists: covariates_project_<RUN_ID_BASE>*.tif.
 [ ] Donor raster exists: covariates_donor_<RUN_ID_BASE>*.tif.
 [ ] BASE_DIR points to the folder containing the TIF files.
-[ ] FNF_SHAPEFILE path is correct or explicitly set to None.
-[ ] ELIGIBLE_SHAPEFILE path is correct or explicitly set to None.
-[ ] FNF and Eligible shapefiles have valid CRS.
-[ ] FNF and Eligible shapefiles overlap the raster extent.
+[ ] DONOR_EXCLUSIONS holds the Leakage Monitoring Zone.
+[ ] The exclusion shapefiles have a valid CRS.
+[ ] The exclusion shapefiles overlap the raster extent.
 [ ] Project and donor rasters have the expected CRS and resolution.
 [ ] Project and donor rasters contain the same covariate bands.
 [ ] WRB2_CODE exists.
@@ -1300,8 +1299,7 @@ wrong shapefile path
 wrong shapefile CRS
 shapefile does not overlap raster
 donor extent too small
-FNF mask removes everything
-Eligible_FNF mask removes everything
+The exclusion layer removes everything (is it a layer of land to keep?)
 ```
 
 Fix:
@@ -1309,7 +1307,8 @@ Fix:
 Run Step 01 without one spatial mask at a time:
 
 ```python
-FNF_SHAPEFILE = None
+DONOR_EXCLUSIONS = None
+PA_EXCLUSIONS = None
 ELIGIBLE_SHAPEFILE = None
 ```
 
@@ -1410,7 +1409,7 @@ The workflow follows these principles:
 ```text
 [ ] The donor pool must represent eligible non-project control conditions.
 [ ] Forest-at-T0 pixels are excluded from both project and donor where applicable.
-[ ] Eligible donor pixels are constrained using the Eligible_FNF spatial mask.
+[ ] Land that is not eligible is in DONOR_EXCLUSIONS, or ELIGIBLE_SHAPEFILE is set.
 [ ] Matching is pre-registered propensity score matching (STARR v1.0 §7.3.4.5).
 [ ] Balance is checked using SMD < 0.1 on every continuous covariate.
 [ ] Pre-trends are tested with pre-registered equivalence / placebo tests; no pair trimming.
@@ -1435,8 +1434,8 @@ Recommended pattern:
 RUN_ID_BASE = "Idiofa_Lobi_2018_buf50km_excl5km_WRB2_v07_raster"
 BASE_DIR = "/content/drive/MyDrive/STARR_Idiofa_New_V2"
 DONOR_EXTENT_KM = 10
-FNF_SHAPEFILE = "/content/drive/MyDrive/STARR_Idiofa_New_V2/FNF18_fullBuffer.shp"
-ELIGIBLE_SHAPEFILE = "/content/drive/MyDrive/STARR_Idiofa_New_V2/Eligible_FNF_fullBuffer.shp"
+DONOR_EXCLUSIONS = "/content/drive/MyDrive/STARR_Idiofa_New_V2/donor_exclusions.shp"
+PA_EXCLUSIONS = "/content/drive/MyDrive/STARR_Idiofa_New_V2/pa_exclusions.shp"
 ```
 
 Recommended `.gitignore`:
@@ -1517,9 +1516,8 @@ RUN_ID_BASE = "Idiofa_Lobi_2018_buf50km_excl5km_WRB2_v07_raster"
 
 BASE_DIR = "/content/drive/MyDrive/STARR_Idiofa_New_V2"
 
-FNF_SHAPEFILE = "/content/drive/MyDrive/STARR_Idiofa_New_V2/FNF18_fullBuffer.shp"
-
-ELIGIBLE_SHAPEFILE = "/content/drive/MyDrive/STARR_Idiofa_New_V2/Eligible_FNF_fullBuffer.shp"
+DONOR_EXCLUSIONS = "/content/drive/MyDrive/STARR_Idiofa_New_V2/donor_exclusions.shp"
+PA_EXCLUSIONS = "/content/drive/MyDrive/STARR_Idiofa_New_V2/pa_exclusions.shp"
 ```
 
 Expected raster files:
