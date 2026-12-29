@@ -341,11 +341,22 @@ function tableFc(rows) {
   return ee.FeatureCollection(rows.map(function (r) { return ee.Feature(null, r); }));
 }
 
+// Intersections and differences leave points and lines where two borders only touch. They
+// have no area, and a shapefile refuses them.
+function polygonsOnly(geom) {
+  var parts = ee.Geometry(geom).geometries().map(function (g) {
+    g = ee.Geometry(g);
+    return ee.Feature(g, { gtype: g.type() });
+  });
+  return ee.FeatureCollection(parts)
+    .filter(ee.Filter.inList('gtype', ['Polygon', 'MultiPolygon']))
+    .geometry(ee.ErrorMargin(1));
+}
 function cleanGeom(geom) {
-  return ee.Geometry(geom)
+  return polygonsOnly(ee.Geometry(geom)
     .buffer(0,    ee.ErrorMargin(1))
     .dissolve(    ee.ErrorMargin(1))
-    .buffer(0,    ee.ErrorMargin(1));
+    .buffer(0,    ee.ErrorMargin(1)));
 }
 
 function addAreaHa(f) {
@@ -768,7 +779,7 @@ if (TENURE_ASSET !== '') {
 // ────────────────────────────────────────────────────────────
 
 var woodyClass = null, landcoverFine = null, chmMean = null;
-var OWN_LULC_LIST = (OWN_LULC_ASSET instanceof Array ? OWN_LULC_ASSET : [OWN_LULC_ASSET])
+var OWN_LULC_LIST = (Array.isArray(OWN_LULC_ASSET) ? OWN_LULC_ASSET : [OWN_LULC_ASSET])
   .filter(function (a) { return a !== ''; })
   .map(function (a) { return typeof a === 'string' ? { id: a } : a; });
 var USE_OWN_LULC = LANDCOVER_SOURCE === 'own' && OWN_LULC_LIST.length > 0;
@@ -1199,7 +1210,8 @@ Export.table.toDrive({
   fileFormat: 'SHP'
 });
 
-Export.table.toDrive({
+// Outer limit only, exclusions NOT removed. With script 1 use donor_area_<RUN_ID>.shp instead.
+if (HOST_REGION_ASSET === '') Export.table.toDrive({
   collection: donorPoolBoundaryFc,
   description: 'STARR_donor_pool_boundary_' + RUN_ID,
   folder: EXPORT_FOLDER,

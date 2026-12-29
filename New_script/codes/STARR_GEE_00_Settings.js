@@ -56,6 +56,13 @@ exports.settings = {
   },
   DONOR_EXCLUSION_NONE_FOUND: [],
 
+  // ── Eligibility (polygon tables uploaded as assets) ──
+  ELIGIBLE_ASSET:  '',                   // Eligible_FNF_fullBuffer: keep the donor inside it
+  FOREST_T0_ASSET: '',                   // FNF18_fullBuffer: remove; '' if ELIGIBLE_ASSET has no forest
+  // Donor shapefile (one feature); the exact donor area stays the 30 m exclusion raster
+  DONOR_POLYGON_SCALE_M: 90,
+  DONOR_MIN_PATCH_HA:    5,
+
   // ── Tenure (Table 11) ──
   TENURE_ASSET:            '',
   TENURE_DECLARED_UNIFORM: '',           // e.g. 'Communal (customary)' with documentation

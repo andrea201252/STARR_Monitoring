@@ -10,15 +10,19 @@
 //       'donor'    = search \ (Activity Area ∪ Leakage Monitoring Zone)
 //   STARR_exclusions_<RUN_ID>    image, byte, 30 m on the export grid, bit codes:
 //       1 = Activity Area + LMZ, 2 = protected areas, 4 = mining, 8 = third-party carbon,
-//       16 = non-carbon plantings, 32 = other; sums = overlaps, 0 = not excluded
-//       (§7.3.4.8, A1.2.2)
-// plus Drive copies (SHP / CSV) for the Python steps and the PDD.
+//       16 = non-carbon plantings, 32 = other, 64 = not eligible, 128 = forest at the start;
+//       sums = overlaps, 0 = not excluded (§7.3.4.8, A1.2.2). Script 2 masks every bit.
+// and on Drive:
+//   donor_area_<RUN_ID>.shp      ONE feature: the donor area with every exclusion, forest, not
+//                                eligible land and permanent water removed (needs ELIGIBLE_ASSET)
+//   host_region_parameters_<RUN_ID>.csv
 //
 // Then set HOST_REGION_ASSET and EXCLUSION_ASSET in Covariate_Extraction.js (script 2): it
 // reads these assets instead of rebuilding buffers, intersections and exclusion masks in
 // every export task. The two scripts must share RUN_ID, EXPORT_CRS and SCALE_M.
 //
-// Cost: vector operations only, plus one byte raster painted from polygons. No Landsat.
+// Cost: vector operations, one byte raster painted from polygons, and the donor polygon
+// drawn from that raster. No Landsat.
 // ============================================================
 
 
@@ -67,6 +71,20 @@ var DONOR_EXCLUSION_ASSETS = setting('DONOR_EXCLUSION_ASSETS', {
 });
 var DONOR_EXCLUSION_NONE_FOUND = setting('DONOR_EXCLUSION_NONE_FOUND', []);   // categories checked with none found, e.g. ['third_party_carbon']
 
+// Eligibility: polygon tables uploaded as assets (id or list of ids).
+//   ELIGIBLE_ASSET   keep the donor INSIDE it  (Eligible_FNF_fullBuffer)
+//   FOREST_T0_ASSET  remove the donor INSIDE it (FNF18_fullBuffer); '' when ELIGIBLE_ASSET
+//                    already leaves the forest out
+var ELIGIBLE_ASSET  = setting('ELIGIBLE_ASSET', '');
+var FOREST_T0_ASSET = setting('FOREST_T0_ASSET', '');
+
+// Donor polygon. The exact donor area is the 30 m exclusion raster; one polygon with all its
+// 30 m edges is too large for a single GEE feature, so it is drawn on coarser cells. A cell is
+// kept only when ALL its 30 m pixels are valid: nothing excluded is ever inside the polygon.
+var DONOR_POLYGON_SCALE_M = setting('DONOR_POLYGON_SCALE_M', 90);   // multiple of SCALE_M
+var DONOR_MIN_PATCH_HA    = setting('DONOR_MIN_PATCH_HA', 5);       // smaller patches are dropped
+var WATER_OCCURRENCE_THRESHOLD = 60;                                // must match script 2
+
 // Vertex simplification of the saved polygons (m). Keeps every later clip cheap.
 var SIMPLIFY_M = 30;
 
@@ -78,11 +96,25 @@ var SIMPLIFY_M = 30;
 var GAPS = [];
 function gap(msg) { GAPS.push(msg); }
 
+// Intersections and differences leave points and lines where two borders only touch. They
+// have no area, and a shapefile refuses them.
+function polygonsOnly(geom) {
+  var parts = ee.Geometry(geom).geometries().map(function (g) {
+    g = ee.Geometry(g);
+    return ee.Feature(g, { gtype: g.type() });
+  });
+  return ee.FeatureCollection(parts)
+    .filter(ee.Filter.inList('gtype', ['Polygon', 'MultiPolygon']))
+    .geometry(ee.ErrorMargin(1));
+}
 function cleanGeom(geom) {
-  return ee.Geometry(geom)
+  return polygonsOnly(ee.Geometry(geom)
     .buffer(0, ee.ErrorMargin(1))
     .dissolve(ee.ErrorMargin(1))
-    .buffer(0, ee.ErrorMargin(1));
+    .buffer(0, ee.ErrorMargin(1)));
+}
+function asList(ids) {
+  return (Array.isArray(ids) ? ids : [ids]).filter(function (id) { return id; });
 }
 function safeIntersect(g1, g2) {
   return ee.Geometry(g1).intersection(ee.Geometry(g2), ee.ErrorMargin(100));
@@ -94,7 +126,7 @@ function tableFc(rows) {
   return ee.FeatureCollection(rows.map(function (r) { return ee.Feature(null, r); }));
 }
 function zoneFeature(zone, geom) {
-  geom = ee.Geometry(geom).simplify(ee.ErrorMargin(SIMPLIFY_M));
+  geom = polygonsOnly(ee.Geometry(geom).simplify(ee.ErrorMargin(SIMPLIFY_M)));
   return ee.Feature(geom, { zone: zone, runid: RUN_ID,
                             area_ha: geom.area(ee.ErrorMargin(10)).divide(10000) });
 }
@@ -162,6 +194,20 @@ if (EXCLUDE_PROTECTED_AREAS) {
         'host region, add it to DONOR_EXCLUSION_NONE_FOUND.');
   }
 });
+function paintAssets(ids) {
+  return paintMask(ids.map(function (a) { return ee.FeatureCollection(a).filterBounds(searchGeom); }));
+}
+var ELIGIBLE_LIST = asList(ELIGIBLE_ASSET), FOREST_LIST = asList(FOREST_T0_ASSET);
+if (ELIGIBLE_LIST.length > 0) {
+  EXCLUSIONS.push({ name: 'not_eligible', code: 64, assets: ELIGIBLE_LIST,
+                    mask: paintAssets(ELIGIBLE_LIST).not() });
+} else {
+  gap('ELIGIBLE_ASSET is empty: land that is not eligible cannot be removed, so the donor polygon ' +
+      'is NOT exported. Upload Eligible_FNF_fullBuffer.shp as an asset and set its id.');
+}
+if (FOREST_LIST.length > 0) {
+  EXCLUSIONS.push({ name: 'forest_at_start', code: 128, assets: FOREST_LIST, mask: paintAssets(FOREST_LIST) });
+}
 var exclusionCode = EXCLUSIONS.reduce(function (img, e) {
   return img.add(e.mask.multiply(e.code));
 }, ee.Image(0)).rename('exclusion_code').toByte().clip(searchGeom);
@@ -171,10 +217,49 @@ print('Exclusion legend:', exclusionLegend);
 
 
 // ────────────────────────────────────────────────────────────
-// 4. EXPORTS
+// 3b. DONOR AREA AS ONE POLYGON
 // ────────────────────────────────────────────────────────────
 
 var EXPORT_GRID = [SCALE_M, 0, 0, 0, -SCALE_M, 0];
+var POLYGON_GRID = [DONOR_POLYGON_SCALE_M, 0, 0, 0, -DONOR_POLYGON_SCALE_M, 0];
+if (DONOR_POLYGON_SCALE_M % SCALE_M !== 0) {
+  throw new Error('DONOR_POLYGON_SCALE_M must be a multiple of SCALE_M (' + SCALE_M + ' m).');
+}
+
+var permanentWater = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence').unmask(0)
+  .gte(WATER_OCCURRENCE_THRESHOLD);
+var insideSearch = paintMask([ee.FeatureCollection([ee.Feature(searchGeom)])]);
+var donorMask = insideSearch.and(exclusionCode.unmask(0, false).eq(0)).and(permanentWater.not())
+  .rename('donor').toByte().setDefaultProjection(EXPORT_CRS, EXPORT_GRID);
+
+var donorCells = donorMask;
+if (DONOR_POLYGON_SCALE_M > SCALE_M) {
+  donorCells = donorMask.reduceResolution({ reducer: ee.Reducer.min(), bestEffort: false, maxPixels: 1024 })
+    .reproject({ crs: EXPORT_CRS, crsTransform: POLYGON_GRID });
+}
+donorCells = donorCells.selfMask();
+var minPatchCells = Math.ceil(DONOR_MIN_PATCH_HA * 10000 / Math.pow(DONOR_POLYGON_SCALE_M, 2));
+if (minPatchCells > 1024) throw new Error('DONOR_MIN_PATCH_HA is too large for DONOR_POLYGON_SCALE_M.');
+if (minPatchCells > 1) {
+  donorCells = donorCells.updateMask(donorCells.connectedPixelCount(minPatchCells, false).gte(minPatchCells));
+}
+var donorPolygon = donorCells.rename('donor').reduceToVectors({
+  geometry: searchGeom, crs: EXPORT_CRS, crsTransform: POLYGON_GRID,
+  geometryType: 'polygon', eightConnected: false, labelProperty: 'donor',
+  maxPixels: 1e13, tileScale: 4
+}).geometry(ee.ErrorMargin(1));
+var donorFc = ee.FeatureCollection([ee.Feature(donorPolygon, {
+  zone: 'donor', runid: RUN_ID, cell_m: DONOR_POLYGON_SCALE_M, minpatchha: DONOR_MIN_PATCH_HA,
+  area_ha: donorPolygon.area(ee.ErrorMargin(1)).divide(10000),
+  exact_ha: ee.Number(donorMask.multiply(ee.Image.pixelArea()).divide(10000).reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: searchGeom, crs: EXPORT_CRS, crsTransform: EXPORT_GRID,
+    maxPixels: 1e13, tileScale: 4 }).get('donor'))
+})]);
+
+
+// ────────────────────────────────────────────────────────────
+// 4. EXPORTS
+// ────────────────────────────────────────────────────────────
 
 Export.table.toAsset({
   collection: hostRegionFc,
@@ -188,10 +273,10 @@ Export.image.toAsset({
   region: searchGeom, crs: EXPORT_CRS, crsTransform: EXPORT_GRID, maxPixels: 1e13,
   pyramidingPolicy: { exclusion_code: 'mode' }
 });
-Export.table.toDrive({
-  collection: hostRegionFc,
-  description: 'STARR_host_region_shp_' + RUN_ID,
-  folder: EXPORT_FOLDER, fileNamePrefix: 'host_region_' + RUN_ID, fileFormat: 'SHP'
+if (ELIGIBLE_LIST.length > 0) Export.table.toDrive({
+  collection: donorFc,
+  description: 'STARR_donor_area_shp_' + RUN_ID,
+  folder: EXPORT_FOLDER, fileNamePrefix: 'donor_area_' + RUN_ID, fileFormat: 'SHP'
 });
 Export.table.toDrive({
   collection: tableFc([
@@ -204,6 +289,8 @@ Export.table.toDrive({
     { name: 'EXCLUSION_LEGEND', value: exclusionLegend },
     { name: 'EXCLUSION_ASSETS', value: EXCLUSIONS.map(function (e) {
         return e.name + ': ' + e.assets.join(' | '); }).join('; ') },
+    { name: 'DONOR_POLYGON', value: ELIGIBLE_LIST.length > 0 ? DONOR_POLYGON_SCALE_M + ' m cells, all pixels valid, ' +
+        'patches >= ' + DONOR_MIN_PATCH_HA + ' ha' : 'not exported: ELIGIBLE_ASSET missing' },
     { name: 'EXPORT_CRS', value: EXPORT_CRS }, { name: 'SCALE_M', value: String(SCALE_M) }
   ].concat(GAPS.map(function (g, i) { return { name: 'missing input ' + (i + 1), value: g }; }))),
   description: 'STARR_host_region_parameters_' + RUN_ID,
