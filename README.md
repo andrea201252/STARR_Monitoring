@@ -299,11 +299,11 @@ Polygon shapefiles of the land to **remove**, better if already dissolved. A lis
 
 A pixel is removed when its centre is inside the polygon. Activity Area pixels are always removed from the donor pool. The dissolved polygons are saved in `01_extract/` and the effect of each one in `extraction_report.json`. A missing file, a file without CRS or without polygons stops the run.
 
-Layers of land to **keep** do not go here. `FNF18_fullBuffer` is one of them: it holds the non-forest land. Step 01 warns when a layer removes more than 60 % of the pixels.
+Layers of land to **keep** do not go here. Step 01 warns when a layer removes more than 60 % of the pixels.
 
 ## 4.4 `ELIGIBLE_SHAPEFILE`
 
-Optional, it works the other way round: the donor keeps only the pixels inside it (for example `Eligible_FNF_fullBuffer.shp`). `None` = off.
+Optional, it works the other way round: the donor keeps only the pixels inside it (land eligible as donor). `None` = off.
 
 ---
 

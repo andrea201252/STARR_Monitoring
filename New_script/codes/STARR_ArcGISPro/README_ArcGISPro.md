@@ -79,7 +79,7 @@ The texts are in `starr_tool_help.py`. After changing a text or a field run `pyt
 
 Exclusions: *Donor exclusions* and *Activity Area exclusions* take one or more polygon layers of the land
 to **remove**. They are dissolved into one polygon, saved in `01_extract/`. Activity Area pixels are always
-removed from the donor pool. Layers of land to keep, such as `FNF18_fullBuffer`, do not go there.
+removed from the donor pool. Layers of land to keep do not go there.
 
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
 (`WRB2_CODE`, `SOC_g_kg`, `NDVI_t0`, `elevation`, `slope_deg`, `dist_roads_km`,

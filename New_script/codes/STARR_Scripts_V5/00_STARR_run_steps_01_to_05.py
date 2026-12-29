@@ -61,7 +61,7 @@ BASE_DIR: str = ""  # e.g. "/path/to/my/data"
 DONOR_EXCLUSIONS: str | list | None = None   # e.g. "/path/to/donor_exclusions.shp"
 PA_EXCLUSIONS:    str | list | None = None   # e.g. "/path/to/pa_exclusions.shp"
 # Optional: the donor keeps only the land INSIDE this layer.
-ELIGIBLE_SHAPEFILE: str | None = None        # e.g. "/path/to/Eligible_FNF_fullBuffer.shp"
+ELIGIBLE_SHAPEFILE: str | None = None        # e.g. "/path/to/eligible_donor_land.shp"
 
 # ══════════════════════════════════════════════════════════════════════
 

@@ -60,8 +60,7 @@ def remove_inside(df, inside, group, pixel_size, pixel_ha=None):
     elif share > SUSPECT_REMOVED_SHARE:
         warnings.append(
             f"{group}: the exclusion layer removes {100 * share:.0f} % of the pixels. It must hold the land "
-            "to REMOVE. Layers of land to KEEP (non-forest or eligible areas such as FNF18_fullBuffer or "
-            "Eligible_FNF_fullBuffer) do not go here.")
+            "to REMOVE, not the land to KEEP.")
     for w in warnings:
         print(f"    WARNING — {w}")
     if removed == n:

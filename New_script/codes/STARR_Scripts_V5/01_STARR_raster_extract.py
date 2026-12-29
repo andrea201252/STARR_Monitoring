@@ -18,7 +18,7 @@ here into one polygon, saved in 01_extract/. The pixels of the Activity Area are
 removed from the donor pool.
 
   eligible_shapefile (optional) works the other way round: the donor keeps only the pixels
-                     INSIDE it (for example Eligible_FNF_fullBuffer).
+                     INSIDE it (land eligible as donor).
 
 Fix compared to the previous version:
   BUG-01  _snap: fix ½ pixel offset (correct rasterio formula)

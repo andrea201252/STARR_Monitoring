@@ -30,7 +30,7 @@ PARAM_HELP = {
                      "pre-existing woody vegetation, roads, settlements, water, areas not planted. Leave empty when "
                      "the Activity Area boundary is already net. Then check the Activity Area (ha) field.",
     "eligible_shapefile": "Optional, it works the other way round: the donor keeps ONLY the land inside this layer. "
-                          "Load the land eligible as donor (e.g. Eligible_FNF_fullBuffer). Leave empty when the land "
+                          "Load the land eligible as donor. Leave empty when the land "
                           "that is not eligible is already in the donor exclusions.",
     "donor_extent_km": "Largest distance of the donor pixels from the Activity Area. 'full' = the whole donor raster. A "
                        "smaller value is faster, but it may leave too few comparable pixels.",
