@@ -188,9 +188,16 @@ var GLC_GROUPS = [
 //          large buffer (hundreds of thousands of EECU-s). Use only via CHM_PRECOMPUTED_ASSET.
 // CHM_PRECOMPUTED_ASSET: a 30 m height image already exported once (any source); if set, it is
 // used as is and no CHM is computed here.
-var CHM_SOURCE            = 'glad';               // 'glad' | 'eth' | 'meta'
+//   'glad_epoch' (DEFAULT): GLAD GLCLU2020 forest height 2000/2005/2010/2015/2020, 30 m, single
+//          images; the latest epoch BEFORE the start year is used (Idiofa 2018 -> 2015,
+//          Muraca 2025 -> 2020), so the stratum stays pre-start (A1.3.1) at no resampling cost.
+var CHM_SOURCE            = 'glad_epoch';         // 'glad_epoch' | 'glad' | 'eth' | 'meta'
 var CHM_PRECOMPUTED_ASSET = '';
+var GLAD_EPOCH = [2020, 2015, 2010, 2005, 2000].filter(function (y) { return y < T0_YEAR; })[0] || 2000;
 var CHM_SOURCES = {
+  glad_epoch: { asset: 'projects/glad/GLCLU2020/Forest_height_' + GLAD_EPOCH, year: GLAD_EPOCH,
+          native_m: 30, image: true, breaks: [3, 5],
+          label: 'GLAD GLCLU2020 forest height ' + GLAD_EPOCH + ' (Landsat-GEDI, 30 m)' },
   glad: { asset: 'projects/sat-io/open-datasets/GLAD/GEDI_V27', year: 2019, native_m: 30,
           label: 'GLAD forest height 2019 (Landsat-GEDI, 30 m)', breaks: [3, 5] },
   eth:  { asset: 'users/nlang/ETH_GlobalCanopyHeight_2020_10m_v1', year: 2020, native_m: 10,
@@ -822,6 +829,9 @@ if (WOODY_SOURCE === 'glc_chm') {
     // Canopy height on the 30 m grid (see CHM_SOURCE for the cost of each option).
     if (CHM_PRECOMPUTED_ASSET !== '') {
       chmMean = ee.Image(CHM_PRECOMPUTED_ASSET).select([0]);
+    } else if (CHM_SOURCE === 'glad_epoch') {
+      chmMean = ee.Image(CHM_ASSET).select([0]);
+      chmMean = chmMean.updateMask(chmMean.lte(60));            // > 60 = no data / water codes
     } else if (CHM_SOURCE === 'glad') {
       // Native 30 m: nearest-neighbour onto the export grid, no aggregation.
       // Image collection of 7 regional tiles (EPSG:4326, ~27.8 m): mosaic, then nearest-neighbour.
@@ -839,7 +849,7 @@ if (WOODY_SOURCE === 'glc_chm') {
         .reduceResolution({ reducer: ee.Reducer.mean(), maxPixels: 1500, bestEffort: true })
         .reproject(GRID_30);
     } else {
-      throw new Error("CHM_SOURCE must be 'glad', 'eth' or 'meta'.");
+      throw new Error("CHM_SOURCE must be 'glad_epoch', 'glad', 'eth' or 'meta'.");
     }
     chmMean = chmMean.rename('chm_mean_m').toFloat();
     var hClass = ee.Image(1).where(chmMean.gte(CHM_BREAKS_M[0]), 2)
