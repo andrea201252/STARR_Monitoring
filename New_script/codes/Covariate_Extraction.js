@@ -766,7 +766,8 @@ if (WOODY_SOURCE === 'glc_chm') {
       chmMean = ee.Image(CHM_PRECOMPUTED_ASSET).select([0]);
     } else if (CHM_SOURCE === 'glad') {
       // Native 30 m: nearest-neighbour onto the export grid, no aggregation.
-      chmMean = ee.Image(CHM_ASSET).select([0]);
+      // Image collection of 7 regional tiles (EPSG:4326, ~27.8 m): mosaic, then nearest-neighbour.
+      chmMean = ee.ImageCollection(CHM_ASSET).filterBounds(rawDonorSearchGeom).mosaic().select([0]);
       chmMean = chmMean.updateMask(chmMean.lte(60));            // > 60 = no data / water codes
     } else if (CHM_SOURCE === 'eth') {
       var eth = ee.Image(CHM_ASSET).select([0]);
