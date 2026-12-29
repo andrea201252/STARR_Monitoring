@@ -147,6 +147,8 @@ var LANDCOVER_SOURCE   = setting('LANDCOVER_SOURCE', 'own');                    
 var OWN_LULC_ASSET  = setting('LULC_T0_TYPE', 'lulc') === 'lulc' ? S.LULC_T0_ASSET : '';
 var OWN_LULC_YEAR   = S.LULC_T0_YEAR;
 var OWN_LULC_GROUPS = S.LULC_GROUPS;
+// 0 is "no data" unless the legend lists it as a class (e.g. 0 = grassland).
+var ZERO_IS_CLASS = OWN_LULC_GROUPS.some(function (g) { return g.codes.indexOf(0) >= 0; });
 var WORLDCOVER_ASSET   = 'ESA/WorldCover/v200';
 var WORLDCOVER_YEAR    = 2021;
 var WORLDCOVER_MIXED_SHARE = 0.6;                  // PROPOSAL: fix in the pre-registration.
@@ -640,7 +642,7 @@ if (WOODY_SOURCE === 'glc_chm') {
       // Mosaic in listed order: the first asset is on top.
       landcoverFine = ee.ImageCollection(OWN_LULC_LIST.slice().reverse().map(function (a) {
         var im = ee.Image(a.id).select([0]);
-        im = a.from ? im.remap(a.from, a.to) : im.updateMask(im.gt(0));
+        im = a.from ? im.remap(a.from, a.to) : ZERO_IS_CLASS ? im : im.updateMask(im.neq(0));
         return im.rename('landcover_fine').toFloat();
       })).mosaic().rename('landcover_fine');
       lcGroup = groupImage(landcoverFine, OWN_LULC_GROUPS);

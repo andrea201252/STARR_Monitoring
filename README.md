@@ -348,7 +348,7 @@ Bands written by `New_script/codes/Covariate_Extraction.js` (v12, STARR v1.0):
 | `WRB2_CODE` | soil group: removes non-soils; gives the texture class only when `TEXTURE_USDA` is missing | - |
 | `tenure` | tenure status, from the project layer | exact |
 | `ecoregion` | RESOLVE `ECO_ID` | exact |
-| `woody_class` | land use / woody type before the start: 1 herbaceous or bare, 2 cropland, 3 shrub, 4 tree, 9 mixed | exact |
+| `woody_class` | 10 × land-cover group + canopy-height class (1–3). Groups come from `LULC_GROUPS` in Settings: 1 cropland, 3 forest, 4 shrubland, 5 grassland, 8 bare soil | exact |
 | `canopy_height_m` | canopy height, only if the map is older than T0 | SMD |
 | `dist_roads_km`, `SOC_g_kg` | additional covariates (`SOC_g_kg` is optional and in t/ha) | SMD |
 | `ndvi_valid_years`, `pixel_area_ha`, `is_project`, `is_donor` | bookkeeping | - |

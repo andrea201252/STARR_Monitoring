@@ -28,14 +28,15 @@ var LULC_T0_ASSET = '';
 var LULC_T0_YEAR  = null;                             // year of that map, e.g. 2018
 // 'fnf'  = forest / non-forest only. The woody stratum of script 02 then uses a global map.
 // 'lulc' = several land-cover classes. The same map also gives the woody stratum (§7.3.4.6):
-//          write its legend in LULC_GROUPS; classes left out (water, built-up) are dropped.
+//          write its legend in LULC_GROUPS. Classes left out (settlements, water) are dropped
+//          from the covariates of the donor pool and of the Activity Area.
+//          Code 0 counts as a class only when it is listed here; otherwise it is "no data".
 var LULC_T0_TYPE  = 'lulc';
 var LULC_GROUPS   = [
+  // group: 1 cropland, 3 forest, 4 shrubland, 5 grassland, 8 bare soil | codes: values of YOUR map
+  { group: 5, codes: [0] },   // grassland
   { group: 3, codes: [1] },   // forest (always 1)
-  { group: 4, codes: [2] },   // shrubland
-  { group: 1, codes: [3] },   // cropland
-  { group: 5, codes: [4] },   // grassland
-  { group: 8, codes: [6] }    // bare soil
+  { group: 4, codes: [3] }    // shrubland          (2 = settlements: dropped)
 ];
 // Tenure (Table 11): a layer, or ONE documented regime for the whole host region.
 var TENURE_ASSET            = '';

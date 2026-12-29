@@ -88,7 +88,8 @@ var donor = insideHost.and(forest.not()).rename('donor').toByte()
   .setDefaultProjection(S.EXPORT_CRS, GRID);
 
 // Land the map does not cover cannot be recognised as forest: check that this share is ~0.
-print('Host region NOT covered by LULC_T0_ASSET (share; includes 0/nodata pixels masked in the map):',
+// When 0 is a real class (e.g. grassland) a high share usually means that 0 was masked in the asset.
+print('Host region NOT covered by LULC_T0_ASSET (share, must be ~0; if high, check whether class 0 is masked in the map):',
   lulc.mask().not().unmask(1, false).rename('uncovered').reduceRegion({
     reducer: ee.Reducer.mean(), geometry: hostGeom, scale: 1000, maxPixels: 1e9, bestEffort: true
   }).get('uncovered'));
