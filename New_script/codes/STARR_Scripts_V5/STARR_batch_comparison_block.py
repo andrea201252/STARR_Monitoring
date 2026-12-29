@@ -1,40 +1,52 @@
 # =====================================================================
-# §8. CONFRONTO BATCH — multi-sorgente × multi-periodo (automatico)
+# §8. BATCH COMPARISON — multi-source × multi-period (automatic)
 # =====================================================================
-# Esegue Step 05 per OGNI combinazione (sorgente AGB × periodo), riusando
-# la stessa Reference Area bloccata (Step 01-04 girano UNA volta: il matching
-# è su covariate statiche, non sull'AGB). Salva i risultati in un folder
-# dedicato, distinti per input e per anni, + un CSV/JSON master di confronto.
+# Runs Step 05 for EVERY combination (AGB source × period), reusing
+# the same locked Reference Area (Step 01-04 run ONCE: the matching
+# is on static covariates, not on AGB). Saves the results in a dedicated
+# folder, distinct by input and by years, + a master comparison CSV/JSON.
 #
-# Richieste implementate:
-#   - ALLOW_NEGATIVE_BASELINE = True  (baseline calcolato anche se <= 0, richiesta PM)
+# STARR v1.0: a negative ΔC_ref is always set to zero (§7.5.2, §7.7.4);
+# the raw negative value stays in the outputs as a diagnostic only.
+# The carbon-model prediction error (STARR 36) must be supplied in
+# CARBON_MODEL_BY_SOURCE below, otherwise Step 05 blocks the run
+# (set s05.DIAGNOSTIC_RUN = True only for exploratory comparisons).
 #   - ROOT_TO_SHOOT_RATIO     = 0.4   (shrubland)
 # =====================================================================
 import json, time, traceback
 from pathlib import Path
 import pandas as pd
 
-assert s05 is not None, "Script Step 05 non caricato (s05 is None)."
-assert 'twin_pixels' in globals(), "twin_pixels mancante: esegui prima Step 01-04."
+assert s05 is not None, "Step 05 script not loaded (s05 is None)."
+assert 'twin_pixels' in globals(), "twin_pixels missing: run Step 01-04 first."
 
-# Risolvi manifest/area come nella cella §7
+# Resolve manifest/area as in cell §7
 _manifest = globals().get('manifest', None)
 if _manifest is None:
     _mpath = OUTPUT_ROOT / '04_reference_area' / 'reference_area_FINAL_manifest.json'
     _manifest = json.load(open(_mpath)) if _mpath.exists() else None
 _area_ha = float(globals().get('PROJECT_AREA_HA_RESOLVED',
                                 globals().get('PROJECT_AREA_HA', 0.0)))
-assert _area_ha > 0, "PROJECT_AREA_HA non risolta (>0)."
+assert _area_ha > 0, "PROJECT_AREA_HA not resolved (>0)."
 
-# ── Override espliciti richiesti ─────────────────────────────────────
-s05.ALLOW_NEGATIVE_BASELINE = True       # baseline anche sotto zero (PM)
+# ── Explicit overrides ───────────────────────────────────────────────
 s05.ROOT_TO_SHOOT_RATIO     = 0.4        # shrubland BGB
-print(f"ALLOW_NEGATIVE_BASELINE = {s05.ALLOW_NEGATIVE_BASELINE} | "
-      f"ROOT_TO_SHOOT_RATIO = {s05.ROOT_TO_SHOOT_RATIO}")
+print(f"ROOT_TO_SHOOT_RATIO = {s05.ROOT_TO_SHOOT_RATIO} | "
+      f"DIAGNOSTIC_RUN = {s05.DIAGNOSTIC_RUN}")
 
-DRY_RUN = False   # True = controlla solo l'esistenza dei file, non esegue
+# Carbon-model accuracy per AGB source (independent validation, A1.5.2-A1.5.7).
+# Fill in rmse_tC_ha (or prediction_se_rate_tC_ha_yr) for each source before a
+# compliant run; None → Step 05 blocks unless s05.DIAGNOSTIC_RUN is True.
+CARBON_MODEL_BY_SOURCE = {
+    'GEDI_embedding':      {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+    'multiyear_embedding': {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+    'standard':            {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+    'phenology':           {'rmse_tC_ha': None, 'bias_tC_ha': None, 'bias_se_tC_ha': None},
+}
 
-# ── Sorgenti AGB: cartella + template nome file (serializzato su {y}) ──
+DRY_RUN = False   # True = only checks the existence of the files, does not run
+
+# ── AGB sources: folder + filename template (serialized on {y}) ──
 DRIVE = Path('/content/drive/MyDrive')
 AGB_SOURCES = {
     'GEDI_embedding': {
@@ -59,13 +71,13 @@ AGB_SOURCES = {
     },
 }
 
-# ── Periodi (start, end), tutti >= 4 anni ────────────────────────────
+# ── Periods (start, end), all >= 4 years ─────────────────────────────
 PERIODS = [
     (2018, 2022), (2018, 2023), (2018, 2024), (2018, 2025),
     (2019, 2023), (2019, 2024), (2019, 2025), (2020, 2024),
 ]
 
-# ── Folder di output dedicato ────────────────────────────────────────
+# ── Dedicated output folder ──────────────────────────────────────────
 _stamp    = time.strftime('%Y%m%d_%H%M%S')
 BATCH_DIR = COMPARISON_DIR / f'batch_AGB_comparison_{_stamp}'
 BATCH_DIR.mkdir(parents=True, exist_ok=True)
@@ -93,23 +105,27 @@ def _curate(src_key, y0, y1, s):
         'period_years':          y1 - y0,
         'mean_ctrl_raw_tC_ha_yr':   s.get('unadjusted_baseline_mean_raw_tC_ha_yr'),
         'delta_C_ref_tC_ha_yr':     s.get('delta_C_ref_y_tC_ha_yr'),
-        'BL_unadj_tCO2e_period':    s.get('BL_unadj_period_tCO2e'),
-        'BL_unadj_tC_period':       s.get('BL_unadj_period_tC'),
+        'delta_C_ref_raw_tC_ha_yr': s.get('delta_C_ref_y_raw_tC_ha_yr'),
+        'years_in_phase2':          s.get('years_in_phase2'),
+        'BR_unadj_tCO2e_period':    s.get('BR_unadj_tCO2e'),
+        'BR_crediting_tCO2e_period': s.get('BR_crediting_tCO2e'),
+        'BR_unadj_tC_period':       s.get('BR_unadj_tC'),
         'project_tC_period':        proj_tC,
         'project_tCO2e_period':     (proj_tC * _co2e) if proj_tC is not None else None,
         'surplus_tC_period':        surp_tC,
         'surplus_tCO2e_period':     (surp_tC * _co2e) if surp_tC is not None else None,
         'uncbsl_percent':           s.get('uncbsl_percent'),
         'uncbsl_fraction':          s.get('uncbsl_fraction'),
-        'ci90_final_tC_ha_yr':      s.get('ci90_abs_final_tC_ha_yr'),
-        'ci90_final_total_tC_period': s.get('ci90_abs_final_total_tC_period'),
-        'ci90_final_source':        s.get('ci90_final_source'),
+        'unc_halfwidth_tC_ha_yr':   s.get('unc_halfwidth_tC_ha_yr'),
+        'se_total_tC_ha_yr':        s.get('se_total_tC_ha_yr'),
+        'se_sampling_source':       s.get('se_sampling_source'),
         'n_ctrl_rows':              s.get('n_control_matched_valid_rows'),
         'n_ctrl_eff_se':            s.get('n_control_effective_for_se'),
         'n_pa_unique':              s.get('n_project_unique_pixels_represented'),
         'project_area_ha':          s.get('project_area_ha'),
-        'baseline_status':          s.get('baseline_uncertainty_adjustment_status'),
-        'allow_negative_baseline':  s.get('allow_negative_baseline'),
+        'UNC_BSL_status':           s.get('UNC_BSL_status'),
+        'negative_rate_set_to_zero': s.get('negative_rate_set_to_zero'),
+        'compliance_issues':        '; '.join(s.get('compliance_issues') or []),
     }
 
 rows, skipped, errors = [], [], []
@@ -123,13 +139,13 @@ for src_key, cfg in AGB_SOURCES.items():
         donor_spec   = _spec(src_key, cfg['donor'],   y0, y1)
         project_spec = _spec(src_key, cfg['project'], y0, y1)
 
-        # Controllo esistenza dei 4 file
+        # Check existence of the 4 files
         paths = [donor_spec['stock_t0_raster'], donor_spec['stock_y_raster'],
                  project_spec['stock_t0_raster'], project_spec['stock_y_raster']]
         missing = [p for p in paths if not Path(p).exists()]
         if missing:
             skipped.append({'run': tag, 'missing': missing})
-            print(f'[{n_done}/{n_total}] SKIP {tag} — file mancanti: {len(missing)}')
+            print(f'[{n_done}/{n_total}] SKIP {tag} — missing files: {len(missing)}')
             continue
 
         if DRY_RUN:
@@ -150,22 +166,20 @@ for src_key, cfg in AGB_SOURCES.items():
                 use_all_matched_rows        = USE_ALL_MATCHED_ROWS,
                 use_matched_project_rows    = USE_MATCHED_PROJECT_ROWS,
                 manifest                    = _manifest,
-                monitoring_period_years     = float(y1 - y0),
                 t0_year                     = y0,
                 monitoring_year             = y1,
-                min_monitoring_period_years = MIN_MONITORING_PERIOD_YEARS,
                 use_conservative_block_ci   = USE_CONSERVATIVE_BLOCK_CI,
                 spatial_block_size_m        = SPATIAL_BLOCK_SIZE_M,
-                allow_negative_baseline     = True,
+                carbon_model                = CARBON_MODEL_BY_SOURCE.get(src_key),
                 verbose                     = False,
             )
             row = _curate(src_key, y0, y1, ci_summary)
             rows.append(row)
-            # salva il summary completo per-run
+            # save the complete per-run summary
             with open(out_dir / 'ci_summary.json', 'w') as f:
                 json.dump(ci_summary, f, indent=2, default=str)
             print(f"[{n_done}/{n_total}] OK   {tag} | "
-                  f"BL={row['BL_unadj_tCO2e_period']:,.0f}  "
+                  f"BR_crediting={row['BR_crediting_tCO2e_period']:,.0f}  "
                   f"surplus={row['surplus_tCO2e_period']:,.0f} tCO2e")
         except Exception as e:
             errors.append({'run': tag, 'error': str(e)})
@@ -178,19 +192,21 @@ if rows:
     master = pd.DataFrame(rows).sort_values('surplus_tCO2e_period', ascending=False)
     master.to_csv(BATCH_DIR / 'comparison_master.csv', index=False)
     master.to_json(BATCH_DIR / 'comparison_master.json', orient='records', indent=2)
-    print(f'\nMaster salvato: {BATCH_DIR / "comparison_master.csv"}  ({len(master)} run)')
+    print(f'\nMaster saved: {BATCH_DIR / "comparison_master.csv"}  ({len(master)} run)')
     display(master)
 else:
-    print('\nNessun run completato. Controlla skipped/errors qui sotto.')
+    print('\nNo run completed. Check skipped/errors below.')
 
 if skipped:
-    print(f'\n{len(skipped)} run saltati (file mancanti):')
+    print(f'\n{len(skipped)} runs skipped (missing files):')
     for s in skipped: print('  -', s['run'])
 if errors:
-    print(f'\n{len(errors)} run con errore:')
+    print(f'\n{len(errors)} runs with error:')
     for e in errors: print('  -', e['run'], '::', e['error'][:80])
 
 with open(BATCH_DIR / 'batch_log.json', 'w') as f:
     json.dump({'completed': len(rows), 'skipped': skipped, 'errors': errors,
                'periods': PERIODS, 'sources': list(AGB_SOURCES.keys()),
-               'allow_negative_baseline': True, 'root_to_shoot_ratio': 0.4}, f, indent=2)
+               'negative_baseline_rule': 'set_to_zero (STARR v1.0 §7.5.2)',
+               'carbon_model_by_source': CARBON_MODEL_BY_SOURCE,
+               'root_to_shoot_ratio': 0.4}, f, indent=2)

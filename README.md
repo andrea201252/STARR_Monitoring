@@ -2,7 +2,26 @@
 
 This repository implements a raster-first workflow for the Gold Standard STARR Track 1 SEMDB approach.
 
-The pipeline extracts project and donor covariate pixels from GEE-exported rasters, applies spatial eligibility masks, performs Mahalanobis KNN matching with hard calipers, applies a parallel-trend / twin-test filter, locks the final reference area, and calculates baseline uncertainty / UNCBSL from locked matched control pixels.
+The pipeline extracts project and donor covariate pixels from GEE-exported rasters, applies spatial eligibility masks and donor-pool exclusions, performs pre-registered propensity score matching, runs pre-registered pre-trend tests, locks the final reference area, and calculates the reference-area rate ΔC_ref, `UNC_BSL` and the baseline removals `BR_unadj` / `BR_crediting` from the locked matched reference pixels.
+
+**Methodology version.** The code follows the final **GS4GG PAA M400-20 STARR v1.0** (published 23/12/2026). Main differences from the consultation draft that the code used before:
+
+| Topic | STARR v1.0 rule | Where |
+|---|---|---|
+| Matching method | Propensity score matching (logit PS, caliper on the PS scale declared ex ante); Mahalanobis KNN removed | Step 02, §7.3.4.5, A1.3.2 |
+| Pre-registration | Whole matching specification frozen before outcomes (`matching_specification.json` + SHA-256; `STARR_REGISTERED_SPEC` enforces it) | `starr_preregistration.py`, §7.3.3(d), A1.2.1 |
+| Table 11 | Texture, tenure, L3 ecoregion exact; elevation ±200 m; slope ±10°; MAP under SMD < 0.1; pre-activity NDVI equivalence (TOST) + woody structure evidence | Step 02 |
+| Balance | SMD < 0.1 on every continuous covariate; failure → design invalid (no trimming) | Step 02, §7.3.4.7 |
+| Pre-trends | ≥ 5 pre-activity years, slope-equivalence or placebo test with pre-registered margins, serial correlation, effect size | Step 03, §7.3.4.10, A1.3.5 |
+| Donor pool | Excludes Activity Area and Leakage Monitoring Zone; masks protected areas, mining, other carbon projects, non-carbon plantings | Step 01, GEE, §7.3.4.4 |
+| ΔC_ref | Matching-weighted mean of per-pixel (C_t − C_prev)/Δt; carbon-model prediction error in the SE; bias correction if significant | Step 05, A1.5 |
+| UNC_BSL | `0.654 × t95 × SE / mean`, fallback 0.10 (draft used 1.645·SE/mean) | Step 05, Eq. 5 |
+| Negative rate | Set to zero; no override | Step 05, §7.5.2, §7.7.4 |
+| Phases | Phase 1 (Years 0–3) baseline 0; Phase 2 from Year 4 (exception up to Year 9) | Step 05, Table 12, §7.3.7 |
+| Crediting | `BR_crediting = BR_unadj × (1 + UNC_BSL)`; DAF once on net removals (Eq. 21); no BR_gov / 1.25 % floor | Step 05 handoff |
+| Validity | Baseline Validity Period 10 years; Step 04 files hashed and re-checked at each verification | Step 04/05, §15.7.3 |
+
+Values the methodology leaves to the project (caliper multiple, equivalence margins, ratio k, cluster size, donor cap) are in `DEFAULT_SPEC` of `starr_preregistration.py`, marked `PROPOSAL`, and must be confirmed before the specification is registered.
 
 The most important implementation rule is that all paths, run IDs, raster names and output folders must remain aligned across all steps.
 
@@ -17,10 +36,11 @@ The workflow is organized into sequential scripts.
 | 00 | `00_STARR_run_steps_01_to_05.py` | Main parametric runner for Steps 01–05 |
 | 00b | `00b_STARR_compare_extents.py` | Optional multi-extent comparison runner |
 | 01 | `01_STARR_raster_extract.py` | Raster extraction and spatial masking |
-| 02 | `02_STARR_matching_data_weights.py` | Hard-caliper + Mahalanobis KNN matching |
-| 03 | `03_STARR_twin_test_selection.py` | Parallel trend / twin-test selection |
+| 02 | `02_STARR_matching_data_weights.py` | Pre-registered propensity score matching + balance + NDVI equivalence |
+| – | `starr_preregistration.py` | Pre-registered specification (DEFAULT_SPEC) and shared statistics |
+| 03 | `03_STARR_twin_test_selection.py` | Pre-registered pre-trend tests (no pair trimming) |
 | 04 | `04_STARR_reference_area_lock.py` | Final reference area construction and lock |
-| 05 | `05_STARR_baseline_confidence_interval_UNCBSL.py` | Baseline CI90 / UNCBSL calculation |
+| 05 | `05_STARR_baseline_confidence_interval_UNCBSL.py` | ΔC_ref, UNC_BSL (Eq. 5), BR_unadj (Eq. 3), BR_crediting |
 | 05 alternative | `05_STARR_baseline_uncertainty.py` | Extended baseline uncertainty + BR calculation variant |
 
 Recommended entry point:
@@ -336,38 +356,36 @@ Each step writes its outputs into a dedicated subfolder.
 
 The project and donor rasters must contain consistent band names.
 
-Minimum expected bands:
+Bands written by `New_script/codes/Covariate_Extraction.js` (v10, STARR v1.0):
 
-```text
-NDVI_YYYY
-NDVI_t0 or equivalent T0 NDVI band
-SOC_g_kg
-elevation
-slope_deg
-dist_roads_km
-WRB2_CODE
-pixel_area_ha
-lon
-lat
-```
+| Band | Content | Use in Step 02 |
+|---|---|---|
+| `NDVI_YYYY` (5 bands) | NDVI of the 5 years before the start date | equivalence test, pre-trend |
+| `NDVI_t0`, `NDVI_slope_5yr` | latest NDVI before the start date, 5-year slope | SMD |
+| `elevation`, `slope_deg` | SRTM | ±200 m, ±10°, SMD |
+| `precip_mm_yr` | mean annual precipitation | SMD |
+| `TEXTURE_USDA` | USDA texture class of the dominant soil (HWSD2) | exact |
+| `WRB2_CODE` | soil group: removes non-soils; gives the texture class only when `TEXTURE_USDA` is missing | - |
+| `tenure` | tenure status, from the project layer | exact |
+| `ecoregion` | RESOLVE `ECO_ID` | exact |
+| `woody_class` | land use / woody type before the start: 1 herbaceous or bare, 2 cropland, 3 shrub, 4 tree, 9 mixed | exact |
+| `canopy_height_m` | canopy height, only if the map is older than T0 | SMD |
+| `dist_roads_km`, `SOC_g_kg` | additional covariates (`SOC_g_kg` is optional and in t/ha) | SMD |
+| `ndvi_valid_years`, `pixel_area_ha`, `is_project`, `is_donor` | bookkeeping | - |
 
-Common expected covariates:
+No band uses images acquired on or after `START_DATE` (A1.3.1). `NDVI_<T0-k>` is the k-th year before the start date; the exact dates are in `data_sources_<RUN_ID>.csv`.
 
-```text
-NDVI_2013
-NDVI_2014
-NDVI_2015
-NDVI_2016
-NDVI_2017
-NDVI_t0
-elevation
-slope_deg
-precip_mm_yr
-SOC_g_kg
-WRB2_CODE
-dist_roads_km
-pixel_area_ha
-```
+The script also exports:
+
+| File | Content |
+|---|---|
+| `exclusion_map_<RUN_ID>.tif` | donor exclusions by category |
+| `audit_areas_<RUN_ID>.csv` | area lost at each check and exclusion |
+| `audit_balance_<RUN_ID>.csv` | covariate balance before and after the exclusions |
+| `data_sources_<RUN_ID>.csv` | provider, version, dates, resolution, processing, limits of each layer (A1.4.1) |
+| `run_parameters_<RUN_ID>.csv` | parameters of the run and inputs still missing |
+
+Inputs to supply in the script: `START_DATE`, `TENURE_ASSET`, `LMZ_ASSET`, and the third-party carbon, non-carbon planting and local mining layers in `DONOR_EXCLUSION_ASSETS`. The console ends with the list of those still missing.
 
 Project and donor rasters must use the same schema.
 
@@ -389,7 +407,9 @@ NDVI_2016
 NDVI_2017
 ```
 
-`WRB2_CODE` is mandatory because Step 02 maps WRB soil codes to soil texture classes.
+`WRB2_CODE` is mandatory. Step 02 reads the texture class from `TEXTURE_USDA`; without that band it falls back to the dominant texture of the soil group, which is approximate (Acrisols: 55% sandy loam, 43% clay loam).
+
+Categorical codes (`tenure`, `ecoregion`, `woody_class`, `TEXTURE_USDA`, `WRB2_CODE`) never enter the propensity score.
 
 ---
 
@@ -525,204 +545,48 @@ If Step 01 returns empty project or donor tables, check:
 
 ---
 
-# 8. Step 02 — Hard-caliper + Mahalanobis KNN matching
+# 8. Step 02 — Pre-registered propensity score matching
 
 Script:
 
 ```text
-02_STARR_matching_data_weights.py
+02_STARR_matching_data_weights.py   (+ starr_preregistration.py)
 ```
 
-Purpose:
-
-Step 02 matches project pixels to donor/reference pixels using plain Mahalanobis distance with hard calipers.
-
-RF-derived feature weights are intentionally removed. The implemented matching is based on plain Mahalanobis distance, standardized covariates and a Ledoit-Wolf covariance estimate.
-
----
+Purpose: build the matched reference set required by STARR v1.0 §7.3.4.5 and A1.3.2.
 
 ## 8.1 Main operations
 
-Step 02:
+1. Loads the specification (`DEFAULT_SPEC`, or the JSON in `STARR_SPEC_PATH`). If `STARR_REGISTERED_SPEC` points to the registered specification, any difference stops the run.
+2. Loads Activity Area and donor pixels from Step 01; reads the texture class from `TEXTURE_USDA` (or maps it from `WRB2_CODE` in older rasters).
+3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, and tenure (tenure can only be skipped if declared uniform, or in a diagnostic run).
+4. Fits a logistic propensity model (IRLS, numpy/scipy only) on all continuous covariates.
+5. Caliper on the logit PS: `0.2 × pooled SD` (Austin 2011) unless a fixed value is registered.
+6. Matches each Activity Area pixel to its k nearest donors on the logit PS inside exact strata (texture, ecoregion, tenure, woody class), with replacement, and checks elevation ±200 m and slope ±10° pair by pair.
+7. Balance: SMD < 0.1 on every continuous covariate, Activity Area vs matching-weighted reference set.
+8. Pre-activity vegetation: TOST equivalence of the 5-year mean NDVI with the registered margin (cluster-robust SE). Woody-structure evidence must be added by the project (NDVI alone is not enough).
+9. Freezes the specification (`matching_specification.json` + SHA-256) and writes `matching_summary.json` with `matching_valid`.
 
-1. Loads `project_pixels_raw` and `donor_pixels_raw` from Step 01.
-2. Reads covariate metadata from `extraction_report.json`.
-3. Maps `WRB2_CODE` to soil texture class.
-4. Removes rows with missing values in matching covariates.
-5. Applies a loose donor prefilter based on project covariate ranges.
-6. Fits a `StandardScaler` on a project + donor sample.
-7. Fits a Ledoit-Wolf covariance matrix on a standardized sample.
-8. Converts Mahalanobis distance into whitened Euclidean distance.
-9. Builds a `ball_tree` KNN index.
-10. Queries KNN candidates in batches to reduce memory use.
-11. Applies hard calipers.
-12. Enforces maximum donor reuse.
-13. Exports matched and unmatched project pixels.
-14. Computes SMD balance diagnostics.
-15. Writes matching summary and diagnostic plots.
+## 8.2 Outputs
+
+```text
+reference_area_pixels.parquet/csv   matched pairs with match_weight = 1/k
+unmatched_project_pixels.csv        Activity Area pixels without a match and why
+SMD_table.csv                       before / after / retained SMD per covariate
+propensity_model_coefficients.csv
+caliper_audit.csv, strata_summary.csv, texture_summary.csv
+pre_activity_vegetation_equivalence.json
+matching_specification.json         frozen specification + SHA-256
+matching_summary.json               matching_valid, compliance_issues, caliper, retained %, …
+```
+
+## 8.3 What happens when matching fails
+
+`matching_valid = False` stops Step 04. STARR v1.0 does not allow trimming pairs or relaxing margins after outcomes are seen: the design must be revised (covariates, donor pool, strata) and re-registered, or Track 1 is not suitable (§7.3.4.10).
 
 ---
 
-## 8.2 Main Step 02 parameters
-
-```python
-K_NEIGHBOURS = 1
-KNN_QUERY_CANDIDATES = 150
-N_DONOR_SAMPLE = 300_000
-ALLOW_TEXTURE_FALLBACK = False
-MAX_DONOR_REUSE = 1
-
-KNN_BATCH_SIZE = 4096
-KNN_N_JOBS = -1
-KNN_LEAF_SIZE = 60
-
-SCALER_FIT_MAX_ROWS = 60_000
-COV_FIT_MAX_ROWS = 40_000
-
-SMD_THRESHOLD = 0.1
-RIDGE_REG = 1e-6
-```
-
----
-
-## 8.3 Hard calipers
-
-The implemented hard calipers are:
-
-```text
-SOC_g_kg       ±10% of project mean
-NDVI_t0        ±10% of project mean
-elevation      ±200 m
-slope_deg      ±10°
-dist_roads_km  ±1 km
-texture_class  exact match
-tenure_col     exact match if available
-```
-
-Parameter block:
-
-```python
-CALIPER_SOC_FRAC_OF_PROJECT_MEAN = 0.10
-CALIPER_NDVI_T0_FRAC_OF_PROJECT_MEAN = 0.10
-CALIPER_ELEVATION_M = 200.0
-CALIPER_SLOPE_DEG = 10.0
-CALIPER_ROADS_KM = 1.0
-```
-
----
-
-## 8.4 Soil texture mapping
-
-`WRB2_CODE` is mapped to texture classes:
-
-```text
-sand
-sandy_loam
-loam
-clay_loam
-clay
-```
-
-If `ALLOW_TEXTURE_FALLBACK = False`, only exact texture matches are allowed.
-
-If `ALLOW_TEXTURE_FALLBACK = True`, fallback texture classes can be used according to the predefined fallback order.
-
-Default recommended setting:
-
-```python
-ALLOW_TEXTURE_FALLBACK = False
-```
-
----
-
-## 8.5 KNN candidate logic
-
-```python
-KNN_QUERY_CANDIDATES = 150
-```
-
-This is the number of donor candidates queried before applying hard calipers.
-
-It is not the final number of matches.
-
-The final number of matches per project pixel is controlled by:
-
-```python
-K_NEIGHBOURS = 1
-```
-
-The workflow is:
-
-```text
-query 150 nearest donor candidates
-→ apply hard calipers
-→ enforce donor reuse
-→ keep the best valid K_NEIGHBOURS match
-```
-
-If too many project pixels remain unmatched, increase `KNN_QUERY_CANDIDATES`.
-
----
-
-## 8.6 Step 02 outputs
-
-```text
-02_matching/
-├── reference_area_pixels.parquet
-├── unmatched_project_pixels.parquet
-├── matching_summary.json
-├── smd_balance.csv
-└── matching_diagnostics.png
-```
-
-Important files:
-
-```text
-reference_area_pixels.parquet
-matching_summary.json
-smd_balance.csv
-```
-
----
-
-## 8.7 Step 02 validation checks
-
-Before moving to Step 03, verify:
-
-```text
-[ ] reference_area_pixels.parquet exists.
-[ ] matching_summary.json exists.
-[ ] n_matched > 0.
-[ ] match_coverage_pct is acceptable.
-[ ] SMD_max <= 0.10.
-[ ] SMD_all_passed is True.
-[ ] unmatched_project_pixels.parquet does not contain most of the PA.
-```
-
-Recommended thresholds for extent comparison:
-
-```text
-match_coverage_pct >= 90%
-SMD_max <= 0.10
-```
-
-If match coverage is low, check:
-
-```text
-[ ] donor extent too small;
-[ ] donor eligible mask too restrictive;
-[ ] FNF mask removing too many pixels;
-[ ] wrong covariate scale;
-[ ] missing or wrong NDVI_t0;
-[ ] texture class too restrictive;
-[ ] KNN_QUERY_CANDIDATES too low;
-[ ] MAX_DONOR_REUSE too strict;
-[ ] project and donor rasters not comparable.
-```
-
----
-
-# 9. Step 03 — Parallel trend / twin-test selection
+# 9. Step 03 — Pre-registered pre-trend tests
 
 Script:
 
@@ -730,89 +594,15 @@ Script:
 03_STARR_twin_test_selection.py
 ```
 
-Purpose:
+Operations (A1.3.5, §7.3.4.10):
 
-Step 03 filters matched project-reference pairs using NDVI time-series behaviour. The goal is to retain only matched control pixels with sufficiently parallel pre-baseline vegetation trends.
+1. Per-pixel OLS slope of NDVI over the ≥ 5 pre-activity years (minimum valid observations per pixel from the specification).
+2. Slope-equivalence TOST: Activity Area vs matching-weighted reference pixels, cluster-robust SE, registered margin (per year).
+3. Placebo difference-in-differences at mid-window, TOST with the registered margin.
+4. Serial correlation (lag-1 autocorrelation of the mean-gap residuals) and effect size (Cohen's d) reported.
+5. No pair is removed. `twin_tested_pixels` is the full matched set; `twin_test_compliant` is True only when the tests pass and `matching_valid` is True.
 
----
-
-## 9.1 Main operations
-
-Step 03:
-
-1. Loads matched pairs from Step 02.
-2. Detects annual NDVI columns.
-3. Extracts years from `NDVI_YYYY` band names.
-4. Computes project NDVI slopes using vectorized OLS.
-5. Computes reference NDVI slopes using vectorized OLS.
-6. Computes pair-level slope differences.
-7. Builds a long-format dataframe for aggregate interaction testing.
-8. Runs an aggregate parallel trend / interaction test.
-9. Selects pairs that pass the twin-test conditions.
-10. Exports accepted twin-tested reference pixels.
-11. Generates diagnostic plots.
-
----
-
-## 9.2 Main Step 03 parameters
-
-```python
-PVALUE_THRESHOLD = 0.05
-PAIR_SLOPE_DIFF_MAX = 0.005
-MIN_SELECTED_FRACTION = 0.30
-MIN_SELECTED_PAIRS = 30
-GRID_N_EXAMPLES = 16
-GRID_SEED = 42
-```
-
----
-
-## 9.3 Step 03 outputs
-
-```text
-03_twin_test/
-├── twin_tested_pixels.parquet
-├── all_pairs_with_twin_metrics.parquet
-├── twin_test_report.json
-└── twin_test_examples_grid.png
-```
-
-Important files:
-
-```text
-twin_tested_pixels.parquet
-twin_test_report.json
-```
-
-These are used by Step 04.
-
----
-
-## 9.4 Step 03 validation checks
-
-Before moving to Step 04, verify:
-
-```text
-[ ] twin_tested_pixels.parquet exists.
-[ ] twin_test_report.json exists.
-[ ] selected_pairs > 0.
-[ ] twin_pass_pct >= 30%, if using the comparison criteria.
-[ ] aggregate_twin_passed is acceptable.
-[ ] NDVI years are correct.
-[ ] NDVI slopes are not dominated by missing data.
-```
-
-If the twin-test rejects too many pairs, check:
-
-```text
-[ ] annual NDVI bands are correct;
-[ ] cloud masking was too strict or too weak;
-[ ] pre-baseline years are wrong;
-[ ] donor area is not comparable;
-[ ] matching covariates do not capture vegetation behaviour;
-[ ] PA and donor have different land-use dynamics;
-[ ] PAIR_SLOPE_DIFF_MAX is too restrictive.
-```
+Outputs: `twin_tested_pixels.*`, `twin_test_report.json`, parallel-trend and slope plots.
 
 ---
 
@@ -831,6 +621,35 @@ Step 04 builds the final locked reference area from the twin-tested matched refe
 The default approach is pixel-support based. Each accepted matched donor/reference pixel is converted into a 30 m support cell.
 
 This avoids creating a smoothed hull that includes unvalidated donor pixels.
+
+Step 04 writes two geometries with two different roles:
+
+| File | What it is | Used for |
+|---|---|---|
+| `reference_area_BOUNDARY.*` | The Reference Area as **one delimited area**, drawn from where the matched pixels fall | Maps, PDD, Reference Area designation (§5.1.2.2) |
+| `reference_area_FINAL.*` | The 30 m cells of the matched pixels only | Baseline ΔC_ref in Step 05 (§7.3.3(e), §7.3.4.11) |
+
+---
+
+## 10.0 Spatialised Reference Area (`starr_reference_boundary.py`)
+
+1. The density of the matched pixels is computed on the raster grid with a Gaussian kernel, weighted by the matching weights.
+2. The core of the area is the land above the density level that encloses 95 % of the matching weight.
+3. Core land enters only if it is an eligible Step 01 donor pixel, and only if its elevation, slope, precipitation, soil, tenure, ecoregion and woody class are within those of the matched pixels. The Activity Area, the Leakage Monitoring Zone, forest and all other masked land stay out, as holes when needed.
+4. Every matched pixel is inside. Those outside the core are kept as their own cell (`zone_type = isolated`). None is dropped after the tests (A1.3.5).
+5. Patches without any matched pixel are discarded.
+
+The land between the matched pixels is reported as `unmatch_ha` and never enters the baseline. The area can have several zones: it is one feature, not a bounding box or a hull.
+
+```python
+RA_BOUNDARY_ENABLED = True
+RA_BOUNDARY_BANDWIDTH_M = None      # None = 500 m (the Step 05 spatial block)
+RA_BOUNDARY_CORE_WEIGHT_PCT = None  # None = 95 %
+```
+
+Fix both values before the lock, because the boundary cannot change for 10 years (§7.3.3(a)). STARR v1.0 does not prescribe how to draw the boundary: the method and the two values are a project choice to justify in the PDD. `reference_area_BOUNDARY_sensitivity.csv` reports the area for 250/500/1000 m and 90/95/99 %. `reference_area_BOUNDARY_balance.csv` compares the Activity Area with the matched pixels and with the whole area.
+
+Step 04 needs `donor_pixels_raw` and `project_pixels_raw` of the same run in `01_extract/`. It stops if matched pixels fall outside the donor pool or inside the Activity Area. The Leakage Monitoring Zone is out only if it was excluded upstream (`LMZ_ASSET` in GEE, or `DONOR_EXCLUSION_SHAPEFILES["leakage_monitoring_zone"]` in Step 01); otherwise a warning is printed and written to the manifest.
 
 ---
 
@@ -872,7 +691,7 @@ Step 04:
 2. Builds reference points from:
    - `ref_lon`
    - `ref_lat`
-3. Automatically detects an appropriate projected CRS.
+3. Uses the CRS of the Step 01 rasters (automatic UTM zone if they are not projected).
 4. Converts accepted reference pixels into support cells.
 5. Uses native raster bounds if available:
    - `ref_cell_xmin`
@@ -882,7 +701,7 @@ Step 04:
 6. Builds the final reference area geometry.
 7. Exports matched donor pixels.
 8. Exports support cells.
-9. Exports the final locked reference area.
+9. Exports the final locked reference area and the spatialised `reference_area_BOUNDARY`.
 10. Generates monitoring points.
 11. Writes covariate summaries.
 12. Writes the final lock manifest.
@@ -918,6 +737,12 @@ The native-bound method is preferred because it preserves exact raster support.
 
 ```text
 04_reference_area/
+├── reference_area_BOUNDARY.gpkg / .shp / .geojson   (one feature)
+├── reference_area_BOUNDARY_zones.gpkg / .shp / .csv (one feature per zone)
+├── reference_area_BOUNDARY_classes.tif              (1 = matched pixel, 2 = unmatched land)
+├── reference_area_BOUNDARY_map.png
+├── reference_area_BOUNDARY_sensitivity.csv
+├── reference_area_BOUNDARY_balance.csv
 ├── reference_area_FINAL.gpkg
 ├── reference_area_FINAL.shp
 ├── reference_area_FINAL.geojson
@@ -950,6 +775,8 @@ GEE_load_reference_area.js
 Before moving to Step 05, verify:
 
 ```text
+[ ] reference_area_BOUNDARY.shp exists and its map looks right.
+[ ] the Leakage Monitoring Zone was excluded upstream (see the manifest).
 [ ] reference_area_FINAL.gpkg exists.
 [ ] reference_area_FINAL_manifest.json exists.
 [ ] final reference area has non-zero area.
@@ -976,7 +803,7 @@ Canonical script:
 
 Purpose:
 
-Step 05 calculates the 90% confidence interval of baseline carbon-stock change from the locked matched control/reference pixels and expresses the uncertainty as `UNCBSL`.
+Step 05 calculates the reference-area rate ΔC_ref from the locked matched reference pixels, its uncertainty `UNC_BSL` (STARR v1.0 Eq. 5) and the baseline removals `BR_unadj` (Eq. 3) and `BR_crediting` (§7.6.1).
 
 This step intentionally stops at baseline uncertainty. It does not calculate:
 
@@ -993,36 +820,31 @@ final issuable GSVERs
 ## 11.1 Formula
 
 ```text
-SE_control = sigma_control / sqrt(N_control)
-CI90_abs   = 1.645 * SE_control
-UNCBSL     = CI90_abs / mean_deltaC_control
+ΔC_ref,y   = Σ w_j ΔC_j / Σ w_j        (w_j = Σ 1/k over the pairs using reference pixel j)
+SE         = sqrt(SE_sampling² + SE_model²)
+             SE_sampling = max(unit-level SE, spatial-block cluster SE)
+             SE_model    = carbon-model prediction error (STARR 36)
+UNC_BSL    = 0.654 × t(0.975, df) × SE / ΔC_ref,y      (fallback 0.10)
+ΔC_BSL     = max(ΔC_ref,y, 0)                          (§7.5.2, §7.7.4)
+BR_unadj   = ΔC_BSL × A × T_phase2 × 44/12             (Eq. 3)
+BR_crediting = BR_unadj × (1 + UNC_BSL)                (Eq. 5, §7.6.1)
 ```
 
-Where:
-
-```text
-sigma_control = standard deviation of ΔC in locked reference pixels
-N_control     = number of unique locked reference/control pixels
-mean_deltaC_control = mean annual carbon-stock change of locked reference pixels
-```
+Phase 1 years (Years 0–3) carry a zero baseline; `T_phase2` counts only Phase 2 years inside the monitoring period.
 
 ---
 
 ## 11.2 Critical implementation rules
 
-Step 05 must follow these rules:
-
 ```text
-[ ] Use only locked matched control/reference pixels.
-[ ] Do not use the full donor pool for uncertainty.
-[ ] Deduplicate reference pixels before calculating N_control.
-[ ] ΔC must be expressed in tC/ha/year.
-[ ] If mean ΔC <= 0, report CI90 but flag UNCBSL as not applicable for baseline-removal crediting.
+[ ] Use only the locked matched reference pixels, with their matching weights.
+[ ] Never use the full donor pool.
+[ ] Supply the carbon-model accuracy (RMSE or prediction SE, bias); otherwise the run stops.
+[ ] A negative ΔC_ref is set to zero; ALLOW_NEGATIVE_BASELINE=True is refused.
+[ ] The monitoring year must be inside the 10-year Baseline Validity Period.
+[ ] The Step 04 file hashes must match.
+[ ] Verification at least every 5 years (§15.2.1(d)).
 ```
-
-The full donor pool must never be used for `UNCBSL`.
-
-`UNCBSL` is calculated only from the locked, twin-tested matched controls.
 
 ---
 
@@ -1237,9 +1059,10 @@ The extent is considered sufficient only if all criteria are satisfied:
 
 ```text
 n_donor / n_project >= 3
-match_coverage_pct >= 90%
-twin_pass_pct >= 30%
-smd_max <= 0.10
+match_coverage_pct >= 90%        (project heuristic)
+matching_valid = True            (Step 02)
+twin_test_compliant = True       (Step 03)
+smd_max < 0.10
 ```
 
 These thresholds are configured as:
@@ -1247,9 +1070,10 @@ These thresholds are configured as:
 ```python
 THRESH_RATIO_3X = 3.0
 THRESH_MATCH_COV_PCT = 90.0
-THRESH_TWIN_PASS_PCT = 30.0
 THRESH_SMD_MAX = 0.10
 ```
+
+The former `twin_pass_pct >= 30%` criterion is gone: STARR v1.0 does not allow trimming pairs after the pre-trend test.
 
 ---
 
@@ -1288,7 +1112,7 @@ If no extent passes:
 [ ] check Eligible_FNF shapefile;
 [ ] check raster alignment;
 [ ] check donor/project covariate overlap;
-[ ] check hard calipers;
+[ ] check exact strata and Table 11 tolerances (unmatched_project_pixels.csv);
 [ ] check NDVI trend quality;
 [ ] consider testing extent > 30 km.
 ```
@@ -1405,7 +1229,11 @@ Before running the pipeline:
 [ ] WRB2_CODE exists.
 [ ] Annual NDVI bands follow the format NDVI_YYYY.
 [ ] DONOR_EXTENT_KM is selected intentionally.
-[ ] If running Step 05, carbon-stock change data are available.
+[ ] START_DATE is set in Covariate_Extraction.js.
+[ ] Tenure layer is available (Table 11 exact match) and set as TENURE_ASSET.
+[ ] Leakage Monitoring Zone and donor exclusion layers are set (Step 01 / GEE).
+[ ] The matching specification is reviewed and registered before outcomes are seen.
+[ ] If running Step 05, carbon-stock change data and the carbon-model accuracy (RMSE, bias) are available.
 [ ] If running Step 05, RUN_ID inside Step 05 matches the effective run ID.
 [ ] Output folder does not contain stale outputs from a different run.
 ```
@@ -1422,7 +1250,8 @@ After the run:
 [ ] 01_extract/extraction_report.json exists.
 [ ] 02_matching/reference_area_pixels.parquet exists.
 [ ] 02_matching/matching_summary.json exists.
-[ ] 02_matching/smd_balance.csv exists.
+[ ] 02_matching/SMD_table.csv exists.
+[ ] 02_matching/matching_specification.json exists (keep its SHA-256 with the registration).
 [ ] 03_twin_test/twin_tested_pixels.parquet exists.
 [ ] 03_twin_test/twin_test_report.json exists.
 [ ] 04_reference_area/reference_area_FINAL.gpkg exists.
@@ -1436,10 +1265,11 @@ Recommended metric checks:
 ```text
 [ ] n_donor / n_project >= 3.
 [ ] match_coverage_pct >= 90%.
-[ ] SMD_max <= 0.10.
-[ ] twin_pass_pct >= 30%.
-[ ] reference_area_ha > 0.
-[ ] N_control is based on unique reference pixels.
+[ ] SMD_max < 0.10 and matching_valid = True.
+[ ] pre-activity NDVI equivalence test passed.
+[ ] twin_test_compliant = True.
+[ ] reference_area_ha > 0 and the manifest has a baseline_validity_period.
+[ ] Step 05 compliance_issues is empty.
 ```
 
 ---
@@ -1540,74 +1370,21 @@ NDVI_2017
 
 ## 17.5 Low match coverage
 
-Possible causes:
+Possible causes: donor pool too small or too restrictive (extent, eligibility mask, exclusions), exact strata too narrow (texture, ecoregion, tenure), elevation/slope tolerances, caliper too tight, too few PS candidates.
 
-```text
-donor pool too small
-donor extent too restrictive
-eligible donor mask too restrictive
-hard calipers too restrictive
-wrong covariate scale
-texture exact match too restrictive
-KNN_QUERY_CANDIDATES too low
-MAX_DONOR_REUSE too strict
-```
-
-Fix:
-
-```text
-[ ] increase DONOR_EXTENT_KM;
-[ ] increase KNN_QUERY_CANDIDATES;
-[ ] inspect FNF and Eligible_FNF masks;
-[ ] check NDVI_t0 scale;
-[ ] check SOC scale;
-[ ] check distance-to-roads units;
-[ ] check elevation/slope units;
-[ ] review texture fallback only if methodologically justified.
-```
+Fix before the specification is registered: enlarge the donor extent, check the masks, increase `KNN_QUERY_CANDIDATES`. After registration the specification cannot change without a new registration.
 
 ---
 
-## 17.6 SMD above 0.10
+## 17.6 SMD of 0.10 or more
 
-Cause:
-
-```text
-Matched controls are not balanced against project pixels.
-```
-
-Fix:
-
-```text
-[ ] improve donor extent;
-[ ] check covariate transformations;
-[ ] verify project/donor covariate distributions;
-[ ] reduce donor reuse;
-[ ] check if donor pool is ecologically comparable;
-[ ] inspect outliers in continuous covariates.
-```
+The design is invalid (`matching_valid = False`). Check covariate units and outliers, the donor pool, and the propensity model covariates; then revise and re-register the design.
 
 ---
 
-## 17.7 Low twin-test pass rate
+## 17.7 Pre-trend test fails
 
-Cause:
-
-```text
-Matched controls do not have sufficiently parallel historical vegetation trends.
-```
-
-Fix:
-
-```text
-[ ] verify annual NDVI composites;
-[ ] verify trend years;
-[ ] check cloud/shadow masking;
-[ ] check if PA and donor pool have different pre-baseline dynamics;
-[ ] increase donor extent;
-[ ] improve matching covariates;
-[ ] review PAIR_SLOPE_DIFF_MAX only with justification.
-```
+`twin_test_compliant = False`. Check the NDVI composites (years, cloud/shadow masking) and the pre-activity dynamics of the donor pool. Margins cannot be relaxed after the results are seen; revise the design or conclude that Track 1 is not suitable (§7.3.4.10).
 
 ---
 
@@ -1649,13 +1426,13 @@ The workflow follows these principles:
 [ ] The donor pool must represent eligible non-project control conditions.
 [ ] Forest-at-T0 pixels are excluded from both project and donor where applicable.
 [ ] Eligible donor pixels are constrained using the Eligible_FNF spatial mask.
-[ ] Matching uses plain Mahalanobis distance with hard calipers.
-[ ] RF-derived feature weights are intentionally not used.
-[ ] Balance is checked using SMD.
-[ ] The final reference area is built from matched and twin-tested donor/reference pixels only.
-[ ] UNCBSL is calculated from locked matched controls, not from the full donor pool.
-[ ] Duplicate control pixels are removed before uncertainty calculation.
-[ ] Negative baseline carbon-stock change must not be converted into baseline removals.
+[ ] Matching is pre-registered propensity score matching (STARR v1.0 §7.3.4.5).
+[ ] Balance is checked using SMD < 0.1 on every continuous covariate.
+[ ] Pre-trends are tested with pre-registered equivalence / placebo tests; no pair trimming.
+[ ] The final reference area is built from the full matched set, locked and hashed.
+[ ] UNC_BSL is calculated from the locked matched reference pixels with their matching weights.
+[ ] The carbon-model prediction error is part of the SE.
+[ ] A negative reference rate is set to zero (no avoided-degradation credit).
 ```
 
 ---
