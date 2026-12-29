@@ -26,7 +26,8 @@
 //   Additional (OFF by default since v11): soil carbon     SOC_g_kg   SMD
 //   Distance to roads: REMOVED (Andrea, 2026-12-29)
 //
-// CHANGED ON 2026-12-29 (Andrea): no tenure band, scenes with at most 20% cloud, no Landsat 9.
+// CHANGED ON 2026-12-29 (Andrea): no tenure band, scenes with at most 20% cloud, Landsat 8 only
+//   (no Landsat 9, no Landsat 5/7: the first year uses the images from LANDSAT8_START).
 //   Table 11 still asks for the same tenure status: show it in the PDD with other evidence.
 //
 // NEW IN v11 (thread "Rivedere la pipeline e testarla su dati reali", 2026-12-28):
@@ -230,12 +231,8 @@ var NDVI_COMPOSITE_STAT = 'median';    // 'median' | 'p90' | 'max'
 
 // Landsat 8 only. Landsat 9 (from 2021-10) is not used.
 var USE_L9 = false;                    // true = L8 + L9
-// Pre-2013 windows (e.g. Idiofa, start 2018, 10 pre-trend years back to 2008): Landsat 5 TM
-// and Landsat 7 ETM+ C2 L2, harmonised to OLI with Roy et al. (2016) OLS coefficients
-// (ETM+ -> OLI; TM treated as ETM+). Used only before LEGACY_LANDSAT_END, i.e. where L8 is
-// missing; Landsat 7 SLC-off stripes (since 2003-05-31) are filled by the multi-scene composite.
-var USE_LEGACY_LANDSAT = true;
-var LEGACY_LANDSAT_END = '2013-06-01';
+// First Landsat 8 images. A window that begins earlier is used from this date on.
+var LANDSAT8_START = '2013-03-18';
 
 
 // ────────────────────────────────────────────────────────────
@@ -331,33 +328,8 @@ function prepL89(img) {
     .copyProperties(img, ['system:time_start']);
 }
 
-// Landsat 5/7 → NDVI on the OLI scale (Roy et al. 2016, Table 2, OLS ETM+ → OLI).
-function prepL57(img) {
-  img = maskL89_QA(img);                       // same QA_PIXEL / QA_RADSAT bits in C2 L2
-  var red = img.select('SR_B3').multiply(0.0000275).add(-0.2).multiply(0.9047).add(0.0061).rename('red');
-  var nir = img.select('SR_B4').multiply(0.0000275).add(-0.2).multiply(0.8462).add(0.0412).rename('nir');
-  var denom = nir.add(red);
-  return nir.subtract(red).divide(denom).rename('NDVI')
-    .updateMask(denom.abs().gt(1e-6)).toFloat()
-    .copyProperties(img, ['system:time_start']);
-}
-function legacyCollection(startDate, endDate, geom) {
-  var end = endDate < LEGACY_LANDSAT_END ? endDate : LEGACY_LANDSAT_END;
-  var out = ee.ImageCollection([]);
-  if (!USE_LEGACY_LANDSAT || startDate >= end) return out;
-  ['LANDSAT/LT05/C02/T1_L2', 'LANDSAT/LE07/C02/T1_L2'].forEach(function (id) {
-    out = out.merge(ee.ImageCollection(id).filterDate(startDate, end).filterBounds(geom)
-      .filter(ee.Filter.lte('CLOUD_COVER', CLOUD_COVER_MAX)).map(prepL57));
-  });
-  return out;
-}
-
-// Landsat collection. USE_L9=false → only L8 (request). true → L8 + L9. Plus L5/L7 before
-// LEGACY_LANDSAT_END when USE_LEGACY_LANDSAT.
+// Landsat 8 (plus Landsat 9 when USE_L9 = true).
 function l89Collection(startDate, endDate, geom) {
-  return l89Only(startDate, endDate, geom).merge(legacyCollection(startDate, endDate, geom));
-}
-function l89Only(startDate, endDate, geom) {
   var l8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
     .filterDate(startDate, endDate)
     .filterBounds(geom)
@@ -452,6 +424,17 @@ for (var kOld = PRETREND_YEARS; !PRETREND_FROM_ANNUAL && kOld >= PRETREND_STEP_Y
                       start: preStartWindow(kOld).start, end: preStartWindow(kNew).end });
 }
 
+ndviYears.concat(trendPeriods).forEach(function (n) {
+  var w = n.window || n;
+  if (w.end <= LANDSAT8_START) {
+    gap(n.band + ' ends before the first Landsat 8 images (' + LANDSAT8_START + '): the band is empty.');
+  } else if (w.start < LANDSAT8_START) {
+    gap(n.band + ' uses Landsat 8 from ' + LANDSAT8_START + ' to ' + w.end + ' (end excluded), not the whole ' +
+        'season: report it, and check that this year does not drive the pre-trend test.');
+    w.start = LANDSAT8_START;        // dates written in the data-source table
+  }
+});
+
 print('--- Landsat scenes (' + (USE_L9 ? 'L8+L9' : 'only L8')
       + ') per pre-start year [' + NDVI_SEASON + '] ---');
 ndviYears.forEach(function (n) {
@@ -466,16 +449,6 @@ trendPeriods.forEach(function (p) {
   }
   print(p.band + ' [' + p.start + ' → ' + p.end + '):', n);
 });
-var OLDEST_NDVI_START = trendPeriods.length > 0 && trendPeriods[0].start < ndviYears[0].window.start
-  ? trendPeriods[0].start : ndviYears[0].window.start;
-if (OLDEST_NDVI_START < '2013-03-18' && !USE_LEGACY_LANDSAT) {
-  gap('Landsat 8 starts on 2013-03-18: the oldest NDVI window (from ' + OLDEST_NDVI_START +
-      ') is incomplete. Set USE_LEGACY_LANDSAT = true (harmonised Landsat 5/7).');
-}
-if (OLDEST_NDVI_START < LEGACY_LANDSAT_END && USE_LEGACY_LANDSAT) {
-  gap('Pre-2013 NDVI from Landsat 5/7 harmonised to OLI (Roy et al. 2016). Cross-sensor bias ' +
-      'affects Activity and Reference alike, but check the event study for a break at 2013.');
-}
 
 
 // ────────────────────────────────────────────────────────────
@@ -929,8 +902,7 @@ var areaTable = tableFc(
     .concat(areaRows('donor_pool', hostGeom, donorValidMask)));
 
 // (c) Data sources (A1.4.1).
-var LANDSAT_SOURCE = (USE_L9 ? 'LANDSAT/LC08 + LC09 /C02/T1_L2' : 'LANDSAT/LC08/C02/T1_L2') +
-  (USE_LEGACY_LANDSAT ? ' + LT05/LE07 C02 T1_L2 before ' + LEGACY_LANDSAT_END + ' (Roy et al. 2016)' : '');
+var LANDSAT_SOURCE = (USE_L9 ? 'LANDSAT/LC08 + LC09 /C02/T1_L2' : 'LANDSAT/LC08/C02/T1_L2');
 var NDVI_PROCESSING = NDVI_COMPOSITE_STAT + ' of the ' + NDVI_SEASON + ' window; scenes with ' +
   'CLOUD_COVER <= ' + CLOUD_COVER_MAX + '%; QA_PIXEL fill, dilated cloud, cirrus, cloud, shadow and saturated pixels masked';
 function source(band, use, provider, dataset, period, resolution, processing, limits) {
