@@ -37,6 +37,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _STEPS = os.path.join(_HERE, "steps")
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+sys.modules.pop("starr_tool_help", None)       # see _fresh_imports
 from starr_tool_help import STEP_HELP  # noqa: E402
 
 # Groups of fields in the tool dialog. Fields without a group are always visible.
@@ -124,6 +125,19 @@ def _check_step05_fields(p):
             "Write the model error here, or the RMSE in the next field: STARR requires it in UNC_BSL (A1.5.1).")
     if p["diagnostic_run"].value:
         p["diagnostic_run"].setWarningMessage("Test run: the outputs are marked NON-COMPLIANT.")
+
+
+def _fresh_imports():
+    """ArcGIS Pro keeps one Python open for the whole session: without this, after replacing the tool
+    folder a run would mix the new files with the old modules still in memory."""
+    for folder in (_HERE, _STEPS):
+        while folder in sys.path:
+            sys.path.remove(folder)
+        sys.path.insert(0, folder)
+    own = {f[:-3] for folder in (_HERE, _STEPS) for f in os.listdir(folder) if f.endswith(".py")}
+    for name in own:
+        sys.modules.pop(name, None)
+    importlib.invalidate_caches()
 
 
 def _load(mod_name, filename, folder=_HERE):
@@ -338,8 +352,7 @@ class STARRBaselineTool(object):
         d01 = os.path.join(out_dir, "01_extract")
         os.makedirs(d01, exist_ok=True)
 
-        sys.path.insert(0, _HERE)
-        sys.path.insert(0, _STEPS)
+        _fresh_imports()
 
         # logging FIRST (before imports), tee'd to the dialog and a .log file, so
         # even an import error is captured.
@@ -608,7 +621,7 @@ class STARRStep05Tool(object):
         project_area_ha = float(val("project_area_ha") or 0.0)
         raster_units = sval("raster_units") or "AGB_Mg_ha"
 
-        sys.path.insert(0, _HERE); sys.path.insert(0, _STEPS)
+        _fresh_imports()
         run_folder = _win_long(run_folder)
         d05 = os.path.join(run_folder, "05_baseline_CI_UNCBSL")
 

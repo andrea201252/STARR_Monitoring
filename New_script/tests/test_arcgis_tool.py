@@ -55,3 +55,15 @@ def test_messages_before_the_run():
 
 def test_every_tooltip_belongs_to_a_field():
     assert set(mth.PARAM_HELP) == {p.name for t in TOOLS for p in t.getParameterInfo()}
+
+
+def test_a_new_run_does_not_use_modules_left_in_memory(monkeypatch):
+    """ArcGIS Pro keeps Python open: after an update the old starr_preregistration was still used."""
+    import types
+    toolbox = mth.load_toolbox()
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "starr_preregistration", types.ModuleType("starr_preregistration"))
+    toolbox._fresh_imports()
+    s02 = toolbox._load("s02", "02_STARR_matching_data_weights.py", toolbox._STEPS)
+    assert Path(s02.prereg.__file__) == ARC / "steps" / "starr_preregistration.py"
+    assert hasattr(s02.prereg, "add_vegetation_history")
