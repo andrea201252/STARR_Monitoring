@@ -81,6 +81,12 @@ Exclusions: *Donor exclusions* and *Activity Area exclusions* take one or more p
 to **remove**. They are dissolved into one polygon, saved in `01_extract/`. Activity Area pixels are always
 removed from the donor pool. Layers of land to keep do not go there.
 
+**Large regions**: the donor raster is read strip by strip and only the pixels used by the matching get
+coordinates and ids. About 50 million pixels need about 9 GB of free memory and a few minutes for Steps 01-04 from a
+local disk. Copy the rasters to a local disk first: from a synchronised or network folder the reading is as slow
+as the connection. If Earth Engine split the export in tiles (`...-0000000000-0000000000.tif`), keep them all in one
+folder and choose any of them: they are read as one raster. The `[time]` lines show how long each part took.
+
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
 (`TEXTURE_USDA`, `WRB2_CODE`, `ecoregion`, `elevation`, `slope_deg`, `precip_mm_yr`, `NDVI_<year>` for the
 5 years before the start, `woody_class`). The tool computes `NDVI_mean_5yr`, the vegetation history of Table 11,

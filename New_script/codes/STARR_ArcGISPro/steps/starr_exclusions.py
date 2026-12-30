@@ -47,10 +47,9 @@ def pixels_inside(df, pixel_size, burn):
     return mask[row, col] > 0
 
 
-def remove_inside(df, inside, group, pixel_size, pixel_ha=None):
-    """Drop the pixels inside the exclusion polygon and report the effect.
+def removal_audit(n, removed, group, pixel_size, pixel_ha=None):
+    """Report the effect of an exclusion layer that removes `removed` of n pixels.
     pixel_ha: area of a pixel, needed when the raster is in degrees."""
-    n, removed = len(df), int(inside.sum())
     share = removed / n if n else 0.0
     ha = pixel_size ** 2 / 10_000.0 if pixel_ha is None else float(pixel_ha)
     print(f"    {group}: {removed:,} of {n:,} pixels removed ({100 * share:.1f} %, {removed * ha:,.0f} ha)")
@@ -65,9 +64,14 @@ def remove_inside(df, inside, group, pixel_size, pixel_ha=None):
         print(f"    WARNING — {w}")
     if removed == n:
         raise RuntimeError(f"{group}: the exclusion layer removes ALL the pixels. {warnings[-1] if warnings else ''}")
-    out = df.loc[~inside].reset_index(drop=True)
-    return out, {"pixels_before": n, "pixels_removed": removed, "pixels_after": len(out),
-                 "removed_share": share, "removed_ha": removed * ha, "warnings": warnings}
+    return {"pixels_before": n, "pixels_removed": removed, "pixels_after": n - removed,
+            "removed_share": share, "removed_ha": removed * ha, "warnings": warnings}
+
+
+def remove_inside(df, inside, group, pixel_size, pixel_ha=None):
+    """Drop the pixels inside the exclusion polygon and report the effect."""
+    audit = removal_audit(len(df), int(inside.sum()), group, pixel_size, pixel_ha)
+    return df.loc[~inside].reset_index(drop=True), audit
 
 
 def activity_pixels_in_donor(donor_df, activity_df):

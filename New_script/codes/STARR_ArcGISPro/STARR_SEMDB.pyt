@@ -374,48 +374,70 @@ class STARRBaselineTool(object):
             # Used only if a covariate raster has no CRS: take it from the exclusion layers.
             _fallback_wkt = next((w for w in (gio.vector_srs_wkt(_catalog_path(arcpy, l))
                                               for l in donor_layers + pa_layers) if w), None)
-            proj_df, _, meta = gio.read_covariate_raster_to_df(
-                project_raster, tile_name="project", fallback_srs_wkt=_fallback_wkt)
-            donor_df, _, _ = gio.read_covariate_raster_to_df(
-                donor_raster, tile_name="donor", fallback_srs_wkt=_fallback_wkt)
-            if proj_df.empty or donor_df.empty:
-                raise RuntimeError("Empty project or donor extraction — check the rasters/band names.")
+            clock = _Clock(arcpy)
+            proj, meta = gio.read_pixels(project_raster, fallback_srs_wkt=_fallback_wkt)
+            if proj.empty:
+                raise RuntimeError("No valid pixel in the Activity Area raster: check the raster and its band names.")
             meta["run_id"] = run_id_full
             meta["t0_year"] = t0_year
-            arcpy.AddMessage(f"  Project pixels : {len(proj_df):,}")
-            arcpy.AddMessage(f"  Donor pixels   : {len(donor_df):,}")
-            veg_years = s02.prereg.add_vegetation_history(proj_df, t0_year)
-            veg_years = s02.prereg.add_vegetation_history(donor_df, t0_year) and veg_years
-            meta["continuous_covariates"] = s02.prereg.table11_continuous(proj_df.columns)
+            arcpy.AddMessage(f"  Project pixels : {len(proj):,}")
+            clock("Activity Area raster read")
+
+            # Only the donor pixels in reach are read; the audit bands are not kept in memory.
+            donor_wkt, donor_geo = gio.raster_crs(donor_raster, _fallback_wkt)
+            pa_x, pa_y = gio.pixel_xy(proj, meta, donor_wkt)
+            donor, donor_meta = gio.read_pixels(
+                donor_raster, skip_bands=DONOR_BANDS_NOT_KEPT, fallback_srs_wkt=_fallback_wkt,
+                bounds=_donor_bounds(pa_x, pa_y, donor_geo, sval("donor_extent_km")),
+                progress=lambda share, n: arcpy.AddMessage(
+                    f"    donor raster: {100 * share:.0f} % read, {n:,} valid pixels"))
+            if donor.empty:
+                raise RuntimeError("No valid pixel in the donor raster: check the raster and its band names.")
+            if donor_meta["n_tiles"] > 1:
+                arcpy.AddMessage(f"  Donor raster in {donor_meta['n_tiles']} tiles: read as one")
+            arcpy.AddMessage(f"  Donor pixels   : {len(donor):,}")
+            clock("donor raster read")
+
+            veg_years = s02.prereg.add_vegetation_history(proj, t0_year)
+            veg_years = s02.prereg.add_vegetation_history(donor, t0_year) and veg_years
+            meta["continuous_covariates"] = s02.prereg.table11_continuous(proj.columns)
             meta["vegetation_history_years"] = veg_years
             arcpy.AddMessage("  Matching covariates (Table 11):")
-            for line in s02.prereg.describe_table11(proj_df.columns, veg_years):
+            for line in s02.prereg.describe_table11(proj.columns, veg_years):
                 arcpy.AddMessage(f"    {line}")
 
             pixel_ha = gio.raster_pixel_area_ha_gdal(project_raster)
-            pa_all = proj_df[["lon", "lat"]].copy()      # none of these can be a donor
             if pa_layers:
-                proj_df = _exclude(arcpy, gio, excl, proj_df, pa_layers, project_raster, meta, pixel_ha,
-                                   d01, "pa_exclusions_dissolved", "Activity Area exclusions")
-            net_ha = len(proj_df) * pixel_ha
+                proj = _exclude(arcpy, gio, excl, proj, meta, pa_layers, project_raster, pixel_ha,
+                                d01, "pa_exclusions_dissolved", "Activity Area exclusions")
+                clock("Activity Area exclusions")
+            net_ha = len(proj) * pixel_ha
             arcpy.AddMessage(f"  Net Activity Area (valid pixels): {net_ha:,.1f} ha")
             if run_step_05 and project_area_ha and abs(net_ha - project_area_ha) > 0.05 * project_area_ha:
                 arcpy.AddWarning(f"  'Activity Area, net' is {project_area_ha:,.1f} ha but the valid pixels cover "
                                  f"{net_ha:,.1f} ha: check the field and the exclusions.")
 
-            donor_df = _clip_donor_extent(arcpy, donor_df, proj_df, sval("donor_extent_km"))
-            in_pa = excl.activity_pixels_in_donor(donor_df, pa_all)
-            donor_df = donor_df.loc[~in_pa].reset_index(drop=True)
+            in_pa = gio.pixels_at(donor, donor_meta, pa_x, pa_y)      # every Activity Area pixel, also the excluded ones
             arcpy.AddMessage(f"  Activity Area pixels removed from the donor pool: {int(in_pa.sum()):,}")
+            donor = gio.keep_rows(donor, ~in_pa)
             if donor_layers:
-                donor_df = _exclude(arcpy, gio, excl, donor_df, donor_layers, donor_raster, meta, pixel_ha,
-                                    d01, "donor_exclusions_dissolved", "Donor exclusions")
+                donor = _exclude(arcpy, gio, excl, donor, donor_meta, donor_layers, donor_raster, pixel_ha,
+                                 d01, "donor_exclusions_dissolved", "Donor exclusions")
+                clock("donor exclusions")
             else:
                 arcpy.AddWarning("  " + excl.missing_donor_exclusions_warning())
             meta["donor_exclusions_applied"] = bool(donor_layers)
             if sval("eligible_shapefile"):
-                donor_df = _exclude(arcpy, gio, excl, donor_df, [sval("eligible_shapefile")], donor_raster, meta,
-                                    pixel_ha, d01, "eligible_dissolved", "Eligible land", keep_inside=True)
+                donor = _exclude(arcpy, gio, excl, donor, donor_meta, [sval("eligible_shapefile")], donor_raster,
+                                 pixel_ha, d01, "eligible_dissolved", "Eligible land", keep_inside=True)
+                clock("eligible land")
+
+            # The matching uses at most 'Maximum donor pixels': only those get coordinates and ids.
+            proj_df = gio.complete_pixels(proj, meta, "project")
+            rows = s02.select_donor_rows(donor, proj_df.columns, meta)
+            donor_df = gio.complete_pixels(donor.iloc[rows], donor_meta, "donor")
+            arcpy.AddMessage(f"  Donor pixels in the pool: {len(donor):,}; used by the matching: {len(donor_df):,}")
+            clock("Step 01")
 
             # ── STEP 02 — matching (identical core) ───────────────────────────
             arcpy.AddMessage("\n[STEP 02] " + STEP_HELP["02"])
@@ -424,6 +446,7 @@ class STARRBaselineTool(object):
                 base_dirs=[d01], output_dir=d02,
                 proj_df=proj_df, donor_df=donor_df, meta=meta, verbose=True)
             arcpy.AddMessage(f"  Matched pairs : {len(matched_df):,}")
+            clock("Step 02")
             if not smd_df.empty:
                 arcpy.AddMessage(f"  SMD max      : {round(float(smd_df['SMD'].max()), 4)}")
 
@@ -434,6 +457,7 @@ class STARRBaselineTool(object):
                 base_dirs=[out02], output_dir=d03,
                 matched_df=matched_df, proj_df=proj_df, meta=meta, verbose=True)
             arcpy.AddMessage(f"  Twin-tested pixels : {len(twin_pixels):,}")
+            clock("Step 03")
 
             # ── STEP 04 — reference-area manifest (LOCK) ──────────────────────
             arcpy.AddMessage("\n[STEP 04] " + STEP_HELP["04"])
@@ -442,8 +466,12 @@ class STARRBaselineTool(object):
             _ms = _read_json(os.path.join(d02, "matching_summary.json"))
             _check_lock_allowed(_ms, twin_report)
             _write_reference_outputs(arcpy, twin_pixels, d04, meta)
+            # The map needs the whole donor pool, not only the pixels used by the matching.
+            donor_cells = gio.cell_table(donor, donor_meta,
+                                         srb.donor_columns(donor.columns, meta["continuous_covariates"]))
+            del donor, donor_df
             boundary_info = _write_reference_boundary(
-                arcpy, gio, srb, twin_pixels, donor_df, proj_df, d04, meta, project_name, run_id_full,
+                arcpy, gio, srb, twin_pixels, donor_cells, proj_df, d04, meta, project_name, run_id_full,
                 bandwidth_m=val("ra_bandwidth_m"), core_weight_pct=val("ra_core_weight_pct"))
             manifest = _build_reference_manifest(twin_pixels, meta, project_name, run_id_full,
                                                  matching_summary=_ms, twin_report=twin_report, d04=d04,
@@ -452,6 +480,7 @@ class STARRBaselineTool(object):
                 json.dump(manifest, fh, indent=2, default=str)
             arcpy.AddMessage(f"  Reference pixels (unique) : "
                              f"{manifest['reference_area_definition'].get('n_unique_pixels')}")
+            clock("Step 04")
 
             # ── STEP 05 — baseline / CI / UNCBSL (identical math, GDAL sampling)
             if run_step_05:
@@ -970,19 +999,35 @@ def _write_reference_boundary(arcpy, gio, srb, df, donor_df, proj_df, out_dir, m
     return info
 
 
-def _clip_donor_extent(arcpy, donor_df, proj_df, extent_km):
-    """Donor pixels within extent_km of the bounding box of the Activity Area."""
+# Bands of the GEE export that no step uses for the donor pool (their nodata still removes the pixel).
+DONOR_BANDS_NOT_KEPT = ("is_project", "is_donor", "NDVI_t0", "NDVI_slope_5yr", "ndvi_valid_years", "pixel_area_ha",
+                        "landcover_fine", "chm_mean_m")
+
+
+class _Clock:
+    """Writes how long each part took, so that a slow one is visible in the messages and in the log."""
+
+    def __init__(self, arcpy):
+        import time
+        self._now, self._say = time.time, arcpy.AddMessage
+        self._start = self._last = time.time()
+
+    def __call__(self, what):
+        now = self._now()
+        self._say(f"  [time] {what}: {(now - self._last) / 60:.1f} min (total {(now - self._start) / 60:.1f} min)")
+        self._last = now
+
+
+def _donor_bounds(x, y, geographic, extent_km):
+    """Box around the Activity Area, extent_km wider on each side; None = the whole donor raster."""
     import numpy as np
     if not extent_km or str(extent_km).lower() == "full":
-        return donor_df
-    km = float(extent_km)
-    lon0, lon1 = proj_df["lon"].min(), proj_df["lon"].max()
-    lat0, lat1 = proj_df["lat"].min(), proj_df["lat"].max()
-    dlat = km / 111.0
-    dlon = km / (111.0 * max(0.1, np.cos(np.deg2rad((lat0 + lat1) / 2.0))))
-    keep = (donor_df["lon"].between(lon0 - dlon, lon1 + dlon) & donor_df["lat"].between(lat0 - dlat, lat1 + dlat))
-    arcpy.AddMessage(f"  Donor distance {km:g} km: {len(donor_df):,} -> {int(keep.sum()):,} pixels")
-    return donor_df[keep].reset_index(drop=True)
+        return None
+    dx = dy = float(extent_km) * 1000.0
+    if geographic:
+        dy = float(extent_km) / 111.0
+        dx = dy / max(0.1, np.cos(np.deg2rad(float(np.mean(y)))))
+    return float(x.min() - dx), float(y.min() - dy), float(x.max() + dx), float(y.max() + dy)
 
 
 def _layer_list(param):
@@ -1027,21 +1072,26 @@ def _dissolve_layers(arcpy, layers, raster, wkt, out_shp, group):
         arcpy.management.Delete(f)
 
 
-def _exclude(arcpy, gio, excl, df, layers, raster, meta, pixel_ha, out_dir, name, group, keep_inside=False):
-    """Remove the pixels inside the dissolved layers (or keep only them, for the eligible land)."""
+def _exclude(arcpy, gio, excl, df, meta, layers, raster, pixel_ha, out_dir, name, group, keep_inside=False):
+    """Remove the pixels inside the dissolved layers (or keep only them, for the eligible land).
+    df, meta: result of gio.read_pixels for `raster`."""
     import shutil as _sh, tempfile as _tf
     tmpd = _tf.mkdtemp(prefix="starr_shp_")            # short path, then move (Windows long paths)
     try:
         shp = os.path.join(tmpd, name + ".shp")
         _dissolve_layers(arcpy, layers, raster, meta["crs"], shp, group)
-        inside = excl.pixels_inside(df, meta["pixel_size"], lambda *grid: gio.burn_polygons(shp, *grid))
+        gt = meta["geotransform"]
+        mask = gio.burn_polygons(shp, gt[0], gt[3], meta["pixel_size"], *meta["shape"])
+        inside = mask[df["grid_row"].to_numpy(), df["grid_col"].to_numpy()] > 0
+        del mask
         if keep_inside:
             arcpy.AddMessage(f"  {group}: {int(inside.sum()):,} of {len(df):,} donor pixels kept")
             if not inside.any():
                 raise RuntimeError(f"{group}: no donor pixel is inside the layer.")
-            out = df.loc[inside].reset_index(drop=True)
+            out = gio.keep_rows(df, inside)
         else:
-            out, audit = excl.remove_inside(df, inside, group, meta["pixel_size"], pixel_ha)
+            audit = excl.removal_audit(len(df), int(inside.sum()), group, meta["pixel_size"], pixel_ha)
+            out = gio.keep_rows(df, ~inside)
             for w in audit["warnings"]:
                 arcpy.AddWarning("  " + w)
         _move_shp_from_temp(arcpy, tmpd, name, out_dir)

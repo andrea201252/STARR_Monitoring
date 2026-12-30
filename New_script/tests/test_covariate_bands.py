@@ -137,3 +137,43 @@ def test_arcgis_copy_detects_the_same_covariates():
     s01 = load(V5 / "01_STARR_raster_extract.py", "s01b")
     gio = load(CODES / "STARR_ArcGISPro" / "starr_geo_io.py", "gio")
     assert gio.detect_continuous_covariates(names) == s01.detect_continuous_covariates(names)
+
+
+def test_donor_rows_chosen_in_advance_are_those_of_step_02():
+    """The ArcGIS tool chooses the donor rows before building the full table: same rows, same order."""
+    import pandas as pd
+    s02 = load(V5 / "02_STARR_matching_data_weights.py", "s02c")
+    s02.N_DONOR_SAMPLE = 500
+    rng = np.random.default_rng(3)
+    n = 6000
+    df = pd.DataFrame({
+        "TEXTURE_USDA": rng.choice([0, 3, 5, 11, 20], n).astype("float32"),
+        "elevation": rng.normal(500, 50, n), "slope_deg": rng.random(n), "precip_mm_yr": rng.normal(1500, 9, n),
+        "NDVI_2017": rng.choice([0.4, 0.5, 1.7, np.nan], n), "NDVI_mean_5yr": rng.choice([0.4, 0.5, np.nan], n)})
+    df["row"] = np.arange(n)
+    old = s02.assign_texture(df, True)
+    old = old.dropna(subset=["elevation", "slope_deg", "precip_mm_yr", "NDVI_mean_5yr"]).reset_index(drop=True)
+    old = s02.stratified_donor_cap(s02.drop_invalid_covariate_rows(old, "DONOR"), 500)
+    assert 495 <= len(old) <= 500                # rounding by stratum
+    assert s02.select_donor_rows(df, df.columns, {}).tolist() == old["row"].tolist()
+
+
+def test_rasters_are_read_in_strips_and_tiles_are_joined(tmp_path):
+    gdal = pytest.importorskip("osgeo.gdal")
+    gio = load(CODES / "STARR_ArcGISPro" / "starr_geo_io.py", "gio2")
+    names = ["NDVI_2017", "elevation", "NDVI_t0"]
+    data = np.random.default_rng(0).random((3, 300, 200)).astype("float32")
+    data[0, 5, 5] = data[1, 6, 6] = data[2, 7, 7] = NODATA           # only the last two remove the pixel
+    for r in (0, 256):
+        part = data[:, r:r + 256]
+        ds = gdal.GetDriverByName("GTiff").Create(str(tmp_path / f"cov-{r:010d}-0000000000.tif"), 200, part.shape[1],
+                                                  3, gdal.GDT_Float32, ["TILED=YES"])
+        ds.SetGeoTransform((600_000, 30, 0, 8_100_000 - 30 * r, 0, -30))
+        for i, name in enumerate(names, 1):
+            band = ds.GetRasterBand(i)
+            band.SetDescription(name); band.SetNoDataValue(NODATA); band.WriteArray(part[i - 1])
+        ds = band = None
+    df, meta = gio.read_pixels(tmp_path / "cov-0000000256-0000000000.tif", skip_bands=["NDVI_t0"])
+    assert meta["n_tiles"] == 2 and meta["shape"] == (300, 200) and len(df) == 300 * 200 - 2
+    assert "NDVI_t0" not in df and np.isnan(df.loc[(df.grid_row == 5) & (df.grid_col == 5), "NDVI_2017"]).all()
+    assert np.allclose(df["elevation"], data[1, df["grid_row"], df["grid_col"]])

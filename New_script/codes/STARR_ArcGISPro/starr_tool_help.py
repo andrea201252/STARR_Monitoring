@@ -18,7 +18,8 @@ PARAM_HELP = {
     "project_raster": "Covariates of the Activity Area. Load covariates_project_<RUN_ID>.tif, exported by GEE "
                       "script 2 (Covariate_Extraction).",
     "donor_raster": "Covariates of the donor pool: the land where the reference pixels are searched (host region "
-                    "minus forest at T0). Load covariates_donor_<RUN_ID>.tif, exported by GEE script 2.",
+                    "minus forest at T0). Load covariates_donor_<RUN_ID>.tif, exported by GEE script 2, from a local "
+                    "disk. If the export is split in several files, keep them together and choose any of them.",
     "output_folder": "Folder where the results are saved: the tool creates <Run ID> inside it, with one subfolder per "
                      "step. Prefer a short path on a local disk.",
     "donor_exclusions": "Land to REMOVE from the donor pool. Load a polygon layer, better if already dissolved; with "

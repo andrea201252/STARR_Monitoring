@@ -16,7 +16,7 @@ Python environment (arcgispro-py3) — no extra installation required.
 the pixel reads are the same values.
 
 Everything that does NOT need GDAL lives in the PURE functions below
-(`build_pixels_dataframe`, `world_to_pixel`, …) so it can be unit-tested without
+(`valid_pixels`, `world_to_pixel`, …) so it can be unit-tested without
 ArcGIS. The GDAL-touching wrappers are kept intentionally thin.
 """
 
@@ -121,55 +121,59 @@ def cell_center_coords(geotransform, rows, cols):
     return x.astype(np.float64), y.astype(np.float64)
 
 
-def build_pixels_dataframe(band_stack, band_names, geotransform,
-                           project_xy_to_lonlat, row_offset=0, tile_name=""):
-    """
-    Flatten a (n_bands, H, W) array into the one-row-per-valid-pixel DataFrame
-    that Steps 02/03/04/05 expect. Mirrors Step 01 `_process_block` exactly.
+def valid_pixels(stack, band_names):
+    """(H, W) mask of the pixels to keep: every REQUIRED band is finite. Mirrors Step 01
+    `_process_block`: the NDVI series (NDVI_YYYY, NDVI2_YYYY) may be NaN (v11)."""
+    ok = np.ones(stack.shape[1:], dtype=bool)
+    for i, name in enumerate(band_names):
+        if not NDVI_SERIES_PATTERN.match(str(name)):
+            ok &= np.isfinite(stack[i])
+    return ok
 
-    A pixel is VALID when every REQUIRED band is finite (nodata must already be
-    np.nan). NDVI series bands (NDVI_YYYY, NDVI2_YYYY) may be NaN (v11).
 
-    project_xy_to_lonlat : callable(x_arr, y_arr) -> (lon_arr, lat_arr)
-        Projects raster-CRS coordinates to WGS84 lon/lat (identity if the raster
-        is already geographic). See `make_lonlat_projector`.
+def complete_pixels(df, meta, tile_name):
+    """Adds to the light table of read_pixels the columns Steps 02-05 expect (coordinates, cell
+    bounds, pixel_id). Costly: call it only on the pixels that are really used."""
+    gt = meta["geotransform"]
+    rows, cols = df["grid_row"].to_numpy(np.int64), df["grid_col"].to_numpy(np.int64)
+    out = df.drop(columns=["grid_row", "grid_col"]).astype(np.float64)
+    x, y = cell_center_coords(gt, rows, cols)
+    lon, lat = make_lonlat_projector(meta["crs"], meta["raster_is_geographic"])(x, y)
+    hw, hh = abs(float(gt[1])) / 2.0, abs(float(gt[5])) / 2.0
+    out["x_utm"], out["y_utm"] = x, y
+    out["lon"], out["lat"] = np.asarray(lon, np.float64), np.asarray(lat, np.float64)
+    out["grid_row"], out["grid_col"] = rows.astype(np.int32), cols.astype(np.int32)
+    out["cell_xmin"], out["cell_ymin"] = x - hw, y - hh
+    out["cell_xmax"], out["cell_ymax"] = x + hw, y + hh
+    out["source_tile"] = tile_name
+    out["pixel_id"] = [f"{tile_name}::r{r}::c{c}" for r, c in zip(rows.tolist(), cols.tolist())]
+    return out.reset_index(drop=True)
 
-    Returns an empty DataFrame if no valid pixel.
-    """
-    band_stack = np.asarray(band_stack, dtype=np.float64)
-    if band_stack.ndim != 3:
-        raise ValueError("band_stack must be (n_bands, H, W)")
-    n_b, H, W = band_stack.shape
-    if len(band_names) != n_b:
-        raise ValueError(f"band_names ({len(band_names)}) != n_bands ({n_b})")
 
-    req = np.array([not NDVI_SERIES_PATTERN.match(str(b)) for b in band_names], dtype=bool)
-    valid_2d = np.isfinite(band_stack[req]).all(axis=0)
-    if not valid_2d.any():
-        return pd.DataFrame()
+def cell_table(df, meta, columns):
+    """Cell bounds plus `columns`: what the Reference Area map needs from the whole donor pool."""
+    gt = meta["geotransform"]
+    x, y = cell_center_coords(gt, df["grid_row"].to_numpy(), df["grid_col"].to_numpy())
+    hw, hh = abs(float(gt[1])) / 2.0, abs(float(gt[5])) / 2.0
+    out = {"cell_xmin": x - hw, "cell_ymin": y - hh, "cell_xmax": x + hw, "cell_ymax": y + hh}
+    out.update({c: df[c].to_numpy() for c in columns if c in df.columns})
+    return pd.DataFrame(out, copy=False)
 
-    rows, cols = np.where(valid_2d)
-    global_rows = rows + int(row_offset)
 
-    x, y = cell_center_coords(geotransform, global_rows, cols)
-    lon, lat = project_xy_to_lonlat(x, y)
+def keep_rows(df, keep):
+    """df with only the rows where keep is True, one column at a time: no second copy in memory.
+    df is emptied."""
+    return pd.DataFrame({c: df.pop(c).to_numpy()[keep] for c in list(df.columns)}, copy=False)
 
-    _, pw, _, _, _, ph = [float(v) for v in geotransform]
-    df = pd.DataFrame(band_stack[:, rows, cols].T, columns=list(band_names))
-    df["x_utm"]     = x
-    df["y_utm"]     = y
-    df["lon"]       = np.asarray(lon, dtype=np.float64)
-    df["lat"]       = np.asarray(lat, dtype=np.float64)
-    df["grid_row"]  = global_rows.astype(np.int32)
-    df["grid_col"]  = cols.astype(np.int32)
-    df["cell_xmin"] = x - abs(pw) / 2.0
-    df["cell_ymin"] = y - abs(ph) / 2.0
-    df["cell_xmax"] = x + abs(pw) / 2.0
-    df["cell_ymax"] = y + abs(ph) / 2.0
-    df["source_tile"] = tile_name
-    df["pixel_id"]  = [f"{tile_name}::r{int(r)}::c{int(c)}"
-                       for r, c in zip(global_rows, cols)]
-    return df
+
+def pixels_at(df, meta, x, y):
+    """True for the pixels of df that hold one of the points x, y (CRS of the raster)."""
+    n_rows, n_cols = meta["shape"]
+    col, row = world_to_pixel(meta["geotransform"], x, y)
+    ok = (row >= 0) & (row < n_rows) & (col >= 0) & (col < n_cols)
+    mask = np.zeros((n_rows, n_cols), dtype=bool)
+    mask[row[ok], col[ok]] = True
+    return mask[df["grid_row"].to_numpy(), df["grid_col"].to_numpy()]
 
 
 def world_to_pixel(geotransform, x, y):
@@ -230,38 +234,100 @@ def _require_gdal():
             "Python (arcgispro-py3), which ships GDAL.")
 
 
-def read_raster_stack(path):
-    """
-    Read a multi-band GeoTIFF into (band_stack, band_names, geotransform,
-    srs_wkt, is_geographic, pixel_size). Nodata is converted to np.nan.
-
-    Band names come from each band's GDAL description (what GEE writes, e.g.
-    'SOC_g_kg'); falls back to 'band{i}' when a description is empty.
-    """
+def _open_raster(path):
+    """Opens the raster. When Earth Engine split the export in tiles (name-0000000000-0000000000.tif),
+    all the tiles of the folder are read as one raster. Returns (dataset, band names, number of tiles)."""
+    import glob, os, re
     _require_gdal()
-    ds = gdal.Open(path, gdal.GA_ReadOnly)
-    if ds is None:
+    path, tiles = str(path), []
+    m = re.match(r"(.*)-\d{10}-\d{10}\.tiff?$", path, re.I)
+    if m:
+        tiles = sorted(f for f in glob.glob(glob.escape(m.group(1)) + "-*.tif*")
+                       if re.search(r"-\d{10}-\d{10}\.tiff?$", f, re.I))
+    first = gdal.Open(path, gdal.GA_ReadOnly)
+    if first is None:
         raise RuntimeError(f"Cannot open raster: {path}")
-    gt = ds.GetGeoTransform()
-    srs_wkt = ds.GetProjection()
-    n = ds.RasterCount
-    stack, names = [], []
-    for i in range(1, n + 1):
-        b = ds.GetRasterBand(i)
-        arr = b.ReadAsArray().astype(np.float64)
-        nod = b.GetNoDataValue()
-        if nod is not None:
-            arr = np.where(arr == nod, np.nan, arr)
-        stack.append(arr)
-        desc = (b.GetDescription() or "").strip()
-        names.append(desc if desc else f"band{i}")
-    ds = None
+    names = [(first.GetRasterBand(i).GetDescription() or "").strip() or f"band{i}"
+             for i in range(1, first.RasterCount + 1)]
+    if len(tiles) < 2:
+        return first, names, 1
+    first = None
+    vrt = gdal.BuildVRT(f"/vsimem/starr_{os.path.basename(m.group(1))}.vrt", tiles)
+    if vrt is None:
+        raise RuntimeError(f"Cannot join the {len(tiles)} tiles of {m.group(1)}")
+    return vrt, names, len(tiles)
+
+
+def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progress=None):
+    """
+    GeoTIFF covariate stack -> (df, meta). One row per valid pixel, in raster order, with grid_row,
+    grid_col and one float32 column per band. All the bands are read together, strip by strip: only
+    the valid pixels stay in memory, so a whole region fits in a normal computer.
+
+    skip_bands       : bands checked for nodata but not kept in the table.
+    bounds           : (xmin, ymin, xmax, ymax) in the CRS of the raster; the rest is not read.
+    fallback_srs_wkt : CRS assumed when the raster has none (e.g. the one of an exclusion layer).
+    progress         : callable(share between 0 and 1, valid pixels so far).
+    """
+    import time
+    gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS") if _HAS_GDAL else None
+    ds, names, n_tiles = _open_raster(path)
+    gt, srs_wkt = ds.GetGeoTransform(), ds.GetProjection() or fallback_srs_wkt or ""
+    width, height = ds.RasterXSize, ds.RasterYSize
     is_geo = False
     if srs_wkt:
         sr = osr.SpatialReference(); sr.ImportFromWkt(srs_wkt)
         is_geo = bool(sr.IsGeographic())
-    pixel_size = abs(float(gt[1]))
-    return np.stack(stack, axis=0), names, gt, srs_wkt, is_geo, pixel_size
+    c0, r0, c1, r1 = 0, 0, width, height
+    if bounds is not None:
+        (ca, cb), (ra, rb) = world_to_pixel(gt, np.array([bounds[0], bounds[2]]), np.array([bounds[3], bounds[1]]))
+        c0, r0, c1, r1 = max(0, int(ca)), max(0, int(ra)), min(width, int(cb) + 1), min(height, int(rb) + 1)
+        if c0 >= c1 or r0 >= r1:
+            raise RuntimeError(f"No pixel of {path} within the requested distance: check that the two "
+                               "covariate rasters have the same coordinate system.")
+    nodata = [ds.GetRasterBand(i).GetNoDataValue() for i in range(1, len(names) + 1)]
+    keep = [i for i, n in enumerate(names) if n not in set(skip_bands)]
+    # Strips aligned with the blocks of the file, about 200 MB each.
+    block = max(1, int(ds.GetRasterBand(1).GetBlockSize()[1]))
+    strip = max(1, int(200e6 / (4.0 * len(names) * (c1 - c0)) // block)) * block
+    gdal.SetCacheMax(max(int(gdal.GetCacheMax()), int(600e6)))
+    rows, cols, parts, n_ok, last = [], [], [[] for _ in keep], 0, time.time()
+    r = r0
+    while r < r1:
+        h = min(strip - r % strip, r1 - r)
+        a = ds.ReadAsArray(c0, r, c1 - c0, h)
+        if a is None:
+            raise RuntimeError(f"Cannot read rows {r}-{r + h} of {path}: the file is damaged or incomplete.")
+        a = a.reshape(len(names), h, c1 - c0).astype(np.float32, copy=False)
+        for i, nod in enumerate(nodata):
+            if nod is not None and np.isfinite(nod):
+                a[i][a[i] == np.float32(nod)] = np.nan
+        rr, cc = np.nonzero(valid_pixels(a, names))
+        rows.append((rr + r).astype(np.int32)); cols.append((cc + c0).astype(np.int32))
+        for part, i in zip(parts, keep):
+            part.append(a[i][rr, cc])
+        n_ok += len(rr)
+        r += h
+        if progress and (time.time() - last > 15 or r >= r1):
+            progress((r - r0) / float(r1 - r0), n_ok)
+            last = time.time()
+    ds = None
+    table = {"grid_row": np.concatenate(rows), "grid_col": np.concatenate(cols)}
+    for part, i in zip(parts, keep):
+        table[names[i]] = np.concatenate(part)
+        part.clear()
+    meta = {
+        "band_names": names,
+        "continuous_covariates": detect_continuous_covariates(names),
+        "ndvi_year_cols": detect_ndvi_year_cols(names),
+        "crs": srs_wkt,
+        "pixel_size": abs(float(gt[1])),
+        "raster_is_geographic": is_geo,
+        "geotransform": gt,
+        "shape": (height, width),
+        "n_tiles": n_tiles,
+    }
+    return pd.DataFrame(table, copy=False), meta
 
 
 def make_lonlat_projector(srs_wkt, is_geographic):
@@ -285,6 +351,22 @@ def make_lonlat_projector(srs_wkt, is_geographic):
     raise RuntimeError("Neither GDAL/osr nor pyproj can reproject the raster to "
                        "lon/lat. The ArcGIS Pro Python normally provides both; "
                        "check the raster CRS.")
+
+
+def raster_crs(path, fallback_srs_wkt=None):
+    """(WKT, is geographic) of a raster."""
+    ds = _open_raster(path)[0]
+    wkt = ds.GetProjection() or fallback_srs_wkt or ""
+    ds = None
+    return wkt, bool(wkt and _osr_srs(wkt).IsGeographic())
+
+
+def pixel_xy(df, meta, dst_wkt):
+    """Centres of the pixels of read_pixels in another CRS (unchanged when it is the same)."""
+    x, y = cell_center_coords(meta["geotransform"], df["grid_row"].to_numpy(), df["grid_col"].to_numpy())
+    if not meta["crs"] or not dst_wkt or _osr_srs(meta["crs"]).IsSame(_osr_srs(dst_wkt)):
+        return x, y
+    return _reproject_xy(meta["crs"], dst_wkt, x, y)
 
 
 def vector_srs_wkt(path):
@@ -315,38 +397,6 @@ def burn_polygons(shp, x_origin, y_origin, pixel_size, n_rows, n_cols):
     mask = ras.GetRasterBand(1).ReadAsArray()
     src = ras = None
     return mask
-
-
-def read_covariate_raster_to_df(path, tile_name=None, fallback_srs_wkt=None):
-    """
-    High-level: GeoTIFF covariate stack → (df, band_names, meta) with the exact
-    schema Step 02 expects. `meta` carries band_names, continuous_covariates,
-    ndvi_year_cols, crs, pixel_size.
-
-    fallback_srs_wkt : if the raster has NO embedded CRS, assume this one
-    (e.g. the CRS of an exclusion layer) so the pixels can still be georeferenced.
-    """
-    stack, names, gt, srs_wkt, is_geo, px = read_raster_stack(path)
-    if (not srs_wkt) and fallback_srs_wkt:
-        srs_wkt = fallback_srs_wkt
-        try:
-            _sr = osr.SpatialReference(); _sr.ImportFromWkt(srs_wkt)
-            is_geo = bool(_sr.IsGeographic())
-        except Exception:
-            is_geo = False
-    projector = make_lonlat_projector(srs_wkt, is_geo)
-    import os
-    tile = tile_name if tile_name is not None else os.path.basename(path)
-    df = build_pixels_dataframe(stack, names, gt, projector, tile_name=tile)
-    meta = {
-        "band_names": names,
-        "continuous_covariates": detect_continuous_covariates(names),
-        "ndvi_year_cols": detect_ndvi_year_cols(names),
-        "crs": srs_wkt,
-        "pixel_size": px,
-        "raster_is_geographic": is_geo,
-    }
-    return df, names, meta
 
 
 def sample_raster_at_lonlat(path, lon, lat, band=1, project_from_lonlat=True):

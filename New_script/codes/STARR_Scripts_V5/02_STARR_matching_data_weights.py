@@ -133,6 +133,7 @@ MATCH_BATCH_SIZE = 4096
 
 # Physically invalid / nodata values (not a matching choice: data cleaning).
 DROP_INVALID_COVARIATES = _env_flag("STARR_DROP_INVALID_COVARIATES", True)
+NDVI_BAND = re.compile(r"^NDVI\d?_(\d{4}|t0)$")
 MIN_VALID_SOC = float(os.environ.get("STARR_MIN_VALID_SOC", "0.0") or 0.0)
 
 # Table 11 mandatory columns.
@@ -281,7 +282,7 @@ def drop_invalid_covariate_rows(df, name, verbose=True):
     keep = pd.Series(True, index=df.index)
     if "SOC_g_kg" in df.columns:
         keep &= (df["SOC_g_kg"] > MIN_VALID_SOC)
-    for c in [c for c in df.columns if re.match(r"^NDVI\d?_(\d{4}|t0)$", str(c))]:
+    for c in [c for c in df.columns if NDVI_BAND.match(str(c))]:
         keep &= df[c].between(-1.0, 1.0) | df[c].isna()
     out = df[keep].reset_index(drop=True)
     if verbose and n0 - len(out) > 0:
@@ -302,25 +303,65 @@ def detect_col(proj_df, donor_df, candidates):
     return None
 
 
+def _cap_positions(strata, sample_n, seed):
+    """Positions of a seeded sample of sample_n rows, stratified by `strata`, grouped by stratum."""
+    codes, _ = pd.factorize(pd.Series(strata), sort=True)
+    rng = np.random.default_rng(seed)
+    frac = sample_n / len(codes)
+    parts = []
+    for k in range(codes.max() + 1):
+        rows = np.flatnonzero(codes == k)
+        n_grp = min(len(rows), max(1, int(round(len(rows) * frac))))
+        parts.append(np.sort(rng.choice(rows, size=n_grp, replace=False)))
+    out = np.concatenate(parts)
+    if len(out) > sample_n:
+        out = pd.Series(out).sample(sample_n, random_state=seed).to_numpy()
+    return out
+
+
 def stratified_donor_cap(donor_df, sample_n, strat_col="texture_class", seed=42):
     """Seeded donor cap stratified by texture (pre-registered, reproducible)."""
     n_total = len(donor_df)
     if sample_n is None or n_total <= int(sample_n):
         return donor_df.reset_index(drop=True)
-    sample_n = int(sample_n)
     if strat_col not in donor_df.columns:
-        return donor_df.sample(sample_n, random_state=seed).reset_index(drop=True)
-    rng = np.random.default_rng(seed)
-    frac = sample_n / n_total
-    parts = []
-    for _, grp in donor_df.groupby(strat_col, sort=True):
-        n_grp = min(len(grp), max(1, int(round(len(grp) * frac))))
-        idx = rng.choice(grp.index.to_numpy(), size=n_grp, replace=False)
-        parts.append(donor_df.loc[np.sort(idx)])
-    out = pd.concat(parts).reset_index(drop=True)
-    if len(out) > sample_n:
-        out = out.sample(sample_n, random_state=seed).reset_index(drop=True)
+        return donor_df.sample(int(sample_n), random_state=seed).reset_index(drop=True)
+    out = donor_df.iloc[_cap_positions(donor_df[strat_col], int(sample_n), seed)].reset_index(drop=True)
     print(f"    Stratified donor cap by {strat_col}: {n_total:,} → {len(out):,} (seed {seed})")
+    return out
+
+
+def select_donor_rows(donor_df, project_columns, meta, spec_path=None):
+    """Rows of the donor table that run_matching_step would keep: same filters, same seeded cap, same
+    order, without copying the table. For donor pools of tens of millions of pixels: only these rows
+    then need coordinates and pixel ids."""
+    spec = resolve_spec(spec_path)
+    m = spec["matching"]
+    usda = "TEXTURE_USDA" in donor_df.columns and "TEXTURE_USDA" in project_columns
+    code = "TEXTURE_USDA" if usda else "WRB2_CODE"
+    legend = USDA_TEXTURE if usda else WRB_TO_TEXTURE
+    if code not in donor_df.columns:
+        raise ValueError(f"{code} missing. Check GEE raster Step 01.")
+    v = donor_df[code].to_numpy()
+    v = np.rint(v) if usda else np.trunc(v)
+    keep = np.isin(v, list(legend))
+    for c in dict.fromkeys(ps_covariates(spec, meta) + list(m.get("pair_tolerances") or {})):
+        if c in donor_df.columns:                          # a missing column stops run_matching_step
+            keep &= ~np.isnan(donor_df[c].to_numpy())
+    if DROP_INVALID_COVARIATES:
+        if "SOC_g_kg" in donor_df.columns:
+            keep &= donor_df["SOC_g_kg"].to_numpy() > MIN_VALID_SOC
+        for c in [c for c in donor_df.columns if NDVI_BAND.match(str(c))]:
+            x = donor_df[c].to_numpy()
+            keep &= ((x >= -1.0) & (x <= 1.0)) | np.isnan(x)
+    rows = np.flatnonzero(keep)
+    cap = spec["donor_pool"]["donor_cap_n"]
+    if cap is None or len(rows) <= int(cap):
+        return rows
+    texture = pd.Series(v[rows]).map(legend)
+    out = rows[_cap_positions(texture, int(cap), int(spec["donor_pool"]["donor_cap_seed"]))]
+    print(f"    Stratified donor cap by texture_class: {len(rows):,} → {len(out):,} "
+          f"(seed {spec['donor_pool']['donor_cap_seed']})")
     return out
 
 
@@ -344,6 +385,19 @@ def resolve_spec(spec_path=None):
 
 
 # ── PROPENSITY SCORE ─────────────────────────────────────────────────
+
+def ps_covariates(spec, meta):
+    """Covariates of the propensity score."""
+    m = spec["matching"]
+    excl = set(m.get("ps_covariates_excluded") or [])
+    if m["ps_covariates"] == "all_continuous_from_step01":
+        covs = [c for c in (meta.get("continuous_covariates") or [])
+                if c not in excl and not str(c).startswith("precip_bin")]
+    else:
+        covs = list(m["ps_covariates"])
+    covs += [c for c in spec["balance"]["mandatory_continuous"] if c not in covs]
+    return covs
+
 
 def fit_propensity(proj_df, donor_df, covs, spec):
     """Logistic PS model on z-scored covariates. Returns logits and model info."""
@@ -771,15 +825,7 @@ def run_matching_step(base_dirs=None, output_dir=None,
     for df in (proj_df, donor_df):
         if prereg.VEG_HISTORY not in df.columns:
             prereg.add_vegetation_history(df, meta.get("t0_year"), spec)
-    excl = set(m.get("ps_covariates_excluded") or [])
-    if m["ps_covariates"] == "all_continuous_from_step01":
-        covs = [c for c in (meta.get("continuous_covariates") or [])
-                if c not in excl and not str(c).startswith("precip_bin")]
-    else:
-        covs = list(m["ps_covariates"])
-    for c in bal["mandatory_continuous"]:
-        if c not in covs:
-            covs.append(c)
+    covs = ps_covariates(spec, meta)
     if not covs:
         raise RuntimeError("No PS covariates. Run Step 01.")
 
