@@ -410,8 +410,8 @@ class STARRBaselineTool(object):
                     f"    donor raster: {100 * share:.0f} % read, {n:,} valid pixels"))
             if donor.empty:
                 raise RuntimeError("No valid pixel in the donor raster: check the raster and its band names.")
-            if donor_meta["n_tiles"] > 1:
-                arcpy.AddMessage(f"  Donor raster in {donor_meta['n_tiles']} tiles: read as one")
+            if donor_meta["note"]:
+                arcpy.AddMessage(f"  Donor raster: {donor_meta['note']}")
             arcpy.AddMessage(f"  Donor pixels   : {len(donor):,}")
             clock("donor raster read")
 

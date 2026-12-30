@@ -185,3 +185,41 @@ def test_rasters_are_read_in_strips_and_tiles_are_joined(tmp_path):
     assert meta["n_tiles"] == 2 and meta["shape"] == (300, 200) and len(df) == 300 * 200 - 2
     assert "NDVI_t0" not in df and np.isnan(df.loc[(df.grid_row == 5) & (df.grid_col == 5), "NDVI_2017"]).all()
     assert np.allclose(df["elevation"], data[1, df["grid_row"], df["grid_col"]])
+
+
+def test_a_mosaic_without_band_names_takes_them_from_the_original_tiles(tmp_path):
+    gdal = pytest.importorskip("osgeo.gdal")
+    gio = load(CODES / "STARR_ArcGISPro" / "starr_geo_io.py", "gio3")
+    names = ["NDVI_2017", "elevation", "TEXTURE_USDA"]
+    rng = np.random.default_rng(0)
+    data = np.stack([rng.random((300, 300)), 400 + 100 * rng.random((300, 300)), rng.integers(1, 14, (300, 300))]).astype("float32")
+    data[:, :40, :90] = NODATA
+
+    def write(name, r, c, part, labels, kind=gdal.GDT_Float32, nodata=NODATA):
+        ds = gdal.GetDriverByName("GTiff").Create(str(tmp_path / name), part.shape[2], part.shape[1], 3, kind)
+        ds.SetGeoTransform((600_000 + 30 * c, 30, 0, 8_100_000 - 30 * r, 0, -30))
+        for i in range(3):
+            band = ds.GetRasterBand(i + 1)
+            band.SetDescription(labels[i]) if labels else None
+            band.SetNoDataValue(nodata) if nodata is not None else None
+            band.WriteArray(part[i])
+
+    tile = "cov-{:010d}-{:010d}.tif".format
+    for r in (0, 200):
+        for c in (0, 200):
+            write(tile(r, c), r, c, data[:, r:r + 200, c:c + 200], names)
+    full, meta = gio.read_pixels(tmp_path / tile(200, 200))
+    assert meta["n_tiles"] == 4 and len(full) == 300 * 300 - 40 * 90
+    # the first tile replaced by the mosaic, without names and without the nodata value; any tile can be chosen
+    write(tile(0, 0), 0, 0, data, None, nodata=None)
+    for chosen in (tile(0, 0), tile(200, 0)):
+        df, meta = gio.read_pixels(tmp_path / chosen)
+        assert meta["band_names"] == names and meta["n_tiles"] == 1 and "same values" in meta["note"]
+        assert df.equals(full)
+    # a mosaic with another name in the same folder
+    write("mosaic.tif", 0, 0, data, None)
+    assert gio.raster_band_names(tmp_path / "mosaic.tif") == names
+    # 'Mosaic To New Raster' with its default pixel type: NDVI becomes 0
+    write(tile(0, 0), 0, 0, np.clip(data, 0, 255).astype("uint8"), None, gdal.GDT_Byte, None)
+    with pytest.raises(RuntimeError, match="NDVI_2017.*32-bit float"):
+        gio.read_pixels(tmp_path / tile(0, 0))

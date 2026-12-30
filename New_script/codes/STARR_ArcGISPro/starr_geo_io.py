@@ -234,28 +234,122 @@ def _require_gdal():
             "Python (arcgispro-py3), which ships GDAL.")
 
 
+TILE_NAME = __import__("re").compile(r"(.*)-\d{10}-\d{10}\.tiff?$", __import__("re").I)
+GEE_NODATA = -9999.0             # NODATA of Covariate_Extraction.js: never a valid covariate
+
+
+def _unnamed(names):
+    return all(n.lower().replace("_", "").startswith("band") for n in names)
+
+
+def _names_in_file(ds):
+    return [(ds.GetRasterBand(i).GetDescription() or "").strip() or f"band{i}" for i in range(1, ds.RasterCount + 1)]
+
+
+def _extent(ds):
+    g = ds.GetGeoTransform()
+    return g[0], g[3] + ds.RasterYSize * g[5], g[0] + ds.RasterXSize * g[1], g[3]
+
+
+def _same_values(ds, other):
+    """Compares, band by band, the pixels two rasters have in common (blocks of 256 x 256 along the
+    diagonal). True = equal, None = no valid pixel in common; otherwise the first band that differs."""
+    a, b = _extent(ds), _extent(other)
+    x0, y0, x1, y1 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    px, py = abs(ds.GetGeoTransform()[1]), abs(ds.GetGeoTransform()[5])
+    n = int(min(256, (x1 - x0) / px, (y1 - y0) / py))
+    if n < 1:
+        return None
+    seen = 0
+    for f in (0.5, 0.3, 0.7, 0.1, 0.9):
+        x, y = x0 + f * ((x1 - x0) - n * px), y1 - f * ((y1 - y0) - n * py)
+        parts = []
+        for d in (ds, other):
+            g = d.GetGeoTransform()
+            c = min(max(int(round((x - g[0]) / g[1])), 0), d.RasterXSize - n)
+            r = min(max(int(round((y - g[3]) / g[5])), 0), d.RasterYSize - n)
+            parts.append(d.ReadAsArray(c, r, n, n).reshape(d.RasterCount, n, n).astype(np.float64))
+        ok = np.isfinite(parts[0]).all(0) & np.isfinite(parts[1]).all(0)
+        for d, v in zip((ds, other), parts):
+            nod = d.GetRasterBand(1).GetNoDataValue()
+            ok &= ~((v == GEE_NODATA) | (np.abs(v) > 1e30) | (v == nod if nod is not None else False)).any(0)
+        for k in range(ds.RasterCount):
+            if ok.any() and not np.allclose(parts[0][k][ok], parts[1][k][ok], rtol=1e-5, atol=1e-5):
+                return k + 1
+        seen += int(ok.sum())
+        if seen > 1000:
+            break
+    return True if seen else None
+
+
 def _open_raster(path):
-    """Opens the raster. When Earth Engine split the export in tiles (name-0000000000-0000000000.tif),
-    all the tiles of the folder are read as one raster. Returns (dataset, band names, number of tiles)."""
-    import glob, os, re
+    """
+    Opens a covariate raster. Returns (dataset, band names, number of tiles, note for the user).
+
+    - Earth Engine splits large exports in tiles (name-0000000000-0000000000.tif): all the tiles of the
+      folder are read as one raster, whichever is chosen.
+    - A mosaic made in ArcGIS loses the band names: they are taken from the original tiles in the same
+      folder, after checking on the common pixels that the values of every band are the same.
+    """
+    import glob, os
     _require_gdal()
-    path, tiles = str(path), []
-    m = re.match(r"(.*)-\d{10}-\d{10}\.tiff?$", path, re.I)
-    if m:
-        tiles = sorted(f for f in glob.glob(glob.escape(m.group(1)) + "-*.tif*")
-                       if re.search(r"-\d{10}-\d{10}\.tiff?$", f, re.I))
+    path = str(path)
     first = gdal.Open(path, gdal.GA_ReadOnly)
     if first is None:
         raise RuntimeError(f"Cannot open raster: {path}")
-    names = [(first.GetRasterBand(i).GetDescription() or "").strip() or f"band{i}"
-             for i in range(1, first.RasterCount + 1)]
-    if len(tiles) < 2:
-        return first, names, 1
-    first = None
-    vrt = gdal.BuildVRT(f"/vsimem/starr_{os.path.basename(m.group(1))}.vrt", tiles)
-    if vrt is None:
-        raise RuntimeError(f"Cannot join the {len(tiles)} tiles of {m.group(1)}")
-    return vrt, names, len(tiles)
+    m, folder = TILE_NAME.match(path), os.path.dirname(path)
+    names, note = _names_in_file(first), ""
+    if not m and not _unnamed(names):
+        return first, names, 1, note
+    files = sorted(glob.glob(os.path.join(glob.escape(folder), "*.tif")) + glob.glob(os.path.join(glob.escape(folder), "*.tiff")))
+    base = os.path.basename
+    if m:
+        files = [f for f in files if TILE_NAME.match(f) and base(TILE_NAME.match(f).group(1)) == base(m.group(1))]
+    others = {f: gdal.Open(f, gdal.GA_ReadOnly) for f in files if base(f) != base(path)}
+    others = {f: d for f, d in others.items() if d is not None and d.RasterCount == first.RasterCount}
+    every = {path: first, **others}
+
+    # One file that covers all the others is a mosaic of them: it is read alone.
+    whole, ds = path, first
+    if m and others:
+        ext = {f: _extent(d) for f, d in every.items()}
+        tol = abs(first.GetGeoTransform()[1]) / 2.0
+        covers = [f for f, a in ext.items() if all(
+            a[0] <= b[0] + tol and a[1] <= b[1] + tol and a[2] >= b[2] - tol and a[3] >= b[3] - tol for b in ext.values())]
+        whole = covers[0] if covers else None
+    n_tiles = 1
+    if whole is None:
+        n_tiles = len(every)
+        ds = gdal.BuildVRT(f"/vsimem/starr_{base(m.group(1))}.vrt", sorted(every))
+        used = [f for f in (ds.GetFileList() or []) if not f.startswith("/vsimem/")] if ds is not None else []
+        if len(used) < n_tiles:
+            raise RuntimeError(f"Only {len(used)} of the {n_tiles} tiles of {m.group(1)} can be joined: they do not "
+                               "have the same bands, pixel type or coordinate system. Use the original files of one export.")
+        note = f"{n_tiles} tiles read as one raster"
+        names = next((n for n in map(_names_in_file, every.values()) if not _unnamed(n)), names)
+    else:
+        ds, names = every[whole], _names_in_file(every[whole])
+        if whole != path or (m and others):
+            note = f"{base(whole)} covers all the tiles: read alone"
+
+    if whole is not None and _unnamed(names):
+        checks = {}
+        for f, d in every.items():
+            if f != whole and not _unnamed(_names_in_file(d)):
+                checks[f] = _same_values(ds, d)
+                if checks[f] is True:
+                    names = _names_in_file(d)
+                    note = f"{base(whole)} is a mosaic without band names: taken from {base(f)}, same values in every band"
+                    break
+        bad = next(((f, k) for f, k in checks.items() if k is not True and k is not None), None)
+        if _unnamed(names) and m and bad:
+            f, k = bad
+            raise RuntimeError(
+                f"{base(whole)} has no band names and its values differ from the original {base(f)} "
+                f"(band {k}, {_names_in_file(every[f])[k - 1]}). The mosaic changed the data: in ArcGIS, 'Mosaic To New "
+                "Raster' writes 8-bit integers unless the pixel type is set to 32-bit float. Use the original files of "
+                "GEE: the tool joins them by itself.")
+    return ds, names, n_tiles, note
 
 
 def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progress=None, band_names=None):
@@ -272,7 +366,7 @@ def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progres
     """
     import time
     gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS") if _HAS_GDAL else None
-    ds, names, n_tiles = _open_raster(path)
+    ds, names, n_tiles, note = _open_raster(path)
     names = list(band_names or names)
     gt, srs_wkt = ds.GetGeoTransform(), ds.GetProjection() or fallback_srs_wkt or ""
     width, height = ds.RasterXSize, ds.RasterYSize
@@ -302,6 +396,7 @@ def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progres
             raise RuntimeError(f"Cannot read rows {r}-{r + h} of {path}: the file is damaged or incomplete.")
         a = a.reshape(len(names), h, c1 - c0).astype(np.float32, copy=False)
         for i, nod in enumerate(nodata):
+            a[i][a[i] == np.float32(GEE_NODATA)] = np.nan           # also when a mosaic forgot the nodata value
             if nod is not None and np.isfinite(nod):
                 a[i][a[i] == np.float32(nod)] = np.nan
         rr, cc = np.nonzero(valid_pixels(a, names))
@@ -328,6 +423,7 @@ def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progres
         "geotransform": gt,
         "shape": (height, width),
         "n_tiles": n_tiles,
+        "note": note,
     }
     return pd.DataFrame(table, copy=False), meta
 
