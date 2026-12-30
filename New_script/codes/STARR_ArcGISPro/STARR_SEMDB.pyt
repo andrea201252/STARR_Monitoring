@@ -374,6 +374,7 @@ class STARRBaselineTool(object):
             s05 = _load("s05", "05_STARR_baseline_confidence_interval_UNCBSL.py", _STEPS)
             srb = _load("srb", "starr_reference_boundary.py", _STEPS)
             excl = _load("starr_exclusions", "starr_exclusions.py", _STEPS)
+            chk = _load("starr_check_run", "starr_check_run.py")
             arcpy.AddMessage("Modules loaded (numpy/scipy only).")
 
             # matching parameters (fresh process — plain attribute set is enough)
@@ -416,6 +417,14 @@ class STARRBaselineTool(object):
                 arcpy.AddMessage(f"  Donor raster: {donor_meta['note']}")
             arcpy.AddMessage(f"  Donor pixels   : {len(donor):,}")
             clock("donor raster read")
+            checks = []
+            if "mosaic" in donor_meta["note"]:
+                checks = chk.mosaic_against_tiles(donor_raster, donor_meta, donor)
+                _say_checks(arcpy, checks)
+                clock("mosaic compared with the original tiles")
+            share = chk.valid_share_by_quarter(donor, donor_meta)
+            arcpy.AddMessage("  Valid donor pixels by quarter of the raster: "
+                             + ", ".join(f"{q} {v:g} %" for q, v in share.items()))
 
             veg_years = s02.prereg.add_vegetation_history(proj, t0_year)
             veg_years = s02.prereg.add_vegetation_history(donor, t0_year) and veg_years
@@ -444,6 +453,7 @@ class STARRBaselineTool(object):
                                 d01, "pa_exclusions_dissolved", "Activity Area exclusions")
                 clock("Activity Area exclusions")
             net_ha = len(proj) * pixel_ha
+            meta["pixel_area_ha"] = pixel_ha
             arcpy.AddMessage(f"  Net Activity Area (valid pixels): {net_ha:,.1f} ha")
             if run_step_05 and project_area_ha and abs(net_ha - project_area_ha) > 0.05 * project_area_ha:
                 arcpy.AddWarning(f"  'Activity Area, net' is {project_area_ha:,.1f} ha but the valid pixels cover "
@@ -503,6 +513,10 @@ class STARRBaselineTool(object):
             os.makedirs(d04, exist_ok=True)
             _ms = _read_json(os.path.join(d02, "matching_summary.json"))
             _check_lock_allowed(_ms, twin_report)
+            old = _read_json(os.path.join(d04, "reference_area_FINAL_manifest.json")) or {}
+            if old.get("lock_status") == "LOCKED":
+                arcpy.AddWarning(f"  This run replaces the Reference Area locked on {str(old.get('timestamp_utc'))[:16]}. After the "
+                                 "registration never do it: use a new Run ID, or the tool 'Step 05 only'.")
             _write_reference_outputs(arcpy, twin_pixels, d04, meta)
             # The map needs the whole donor pool, not only the pixels used by the matching.
             donor_cells = gio.cell_table(donor, donor_meta,
@@ -519,6 +533,19 @@ class STARRBaselineTool(object):
             arcpy.AddMessage(f"  Reference pixels (unique) : "
                              f"{manifest['reference_area_definition'].get('n_unique_pixels')}")
             clock("Step 04")
+            area = manifest["reference_area_definition"]
+            arcpy.AddMessage(f"  Area of the matched pixels: {area['total_ha'] or 0:,.1f} ha")
+
+            arcpy.AddMessage("\n[CHECK] Independent check: rasters, shapefiles and pairs read again")
+            try:
+                done = chk.check_run(twin_pixels, proj_df, meta, donor_meta, project_raster, donor_raster, d01, veg_years)
+            except Exception as e:                       # the run is complete: say that it was not checked
+                done = [("FAIL", f"check not completed: {type(e).__name__}: {e}")]
+            _say_checks(arcpy, done)
+            chk.write(checks + done, out_dir)
+            if _ms.get("compliance_issues"):
+                arcpy.AddWarning("  Still to be documented for STARR: " + ", ".join(_ms["compliance_issues"]))
+            clock("check")
 
             # ── STEP 05 — baseline / CI / UNCBSL (identical math, GDAL sampling)
             if run_step_05:
@@ -848,6 +875,7 @@ def _build_reference_manifest(twin_pixels, meta, project_name, run_id,
         },
         "matching_specification_sha256": ms.get("specification_sha256"),
         "matching_valid": ms.get("matching_valid"),
+        "compliance_issues": ms.get("compliance_issues"),
         "twin_test_compliant": (twin_report or {}).get("twin_test_compliant"),
         "files_sha256": sha,
     }
@@ -1053,6 +1081,11 @@ def _band_names(arcpy, gio, path):
         if len(shown) == len(names) and not any(n.lower().startswith("band") for n in shown):
             return shown
     return names
+
+
+def _say_checks(arcpy, checks):
+    for level, text in checks:
+        (arcpy.AddWarning if level == "FAIL" else arcpy.AddMessage)(f"  {level:<5s}{text}")
 
 
 class _Clock:

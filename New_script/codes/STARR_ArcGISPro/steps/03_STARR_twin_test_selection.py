@@ -615,7 +615,8 @@ def run_twin_test(base_dirs=None, output_dir=None, matched_df=None,
         print(f"\n{'=' * 60}")
         print(f"Pre-trend test passed   : {tests['passed']}")
         print(f"Step 02 matching valid  : {match_summary.get('matching_valid')}")
-        print(f"Track 1 design compliant: {passed}")
+        issues = match_summary.get("compliance_issues") or []
+        print(f"Track 1 tests passed    : {passed}" + (f" | still to be documented: {', '.join(issues)}" if issues else ""))
         if not passed:
             print("  → Step 04 will refuse to lock. Revise the pre-registered design "
                   "or declare Track 1 unsuitable (A1.3.5).")

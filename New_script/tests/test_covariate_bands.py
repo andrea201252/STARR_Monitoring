@@ -267,3 +267,31 @@ def test_the_map_behind_the_strata_is_named():
     source, problem = prereg.land_cover_of_strata([10, 20, 30, 30], [21, 41, 51, 51])
     assert source.startswith("ESA WorldCover") and "25 %" in problem
     assert prereg.land_cover_of_strata([51, 120, 130], [21, 41, 51])[0].startswith("GLC_FCS30D")
+
+
+def test_a_hole_in_the_mosaic_is_seen(tmp_path):
+    gdal = pytest.importorskip("osgeo.gdal")
+    sys.path.insert(0, str(CODES / "STARR_ArcGISPro"))
+    import starr_check_run as chk
+    import starr_geo_io as gio
+    data = np.random.default_rng(1).random((2, 400, 400)).astype("float32")
+
+    def write(r, c, part, named):
+        ds = gdal.GetDriverByName("GTiff").Create(str(tmp_path / f"cov-{r:010d}-{c:010d}.tif"), part.shape[2], part.shape[1],
+                                                  2, gdal.GDT_Float32)
+        ds.SetGeoTransform((600_000 + 30 * c, 30, 0, 8_100_000 - 30 * r, 0, -30))
+        for i, name in enumerate(["elevation", "slope_deg"]):
+            band = ds.GetRasterBand(i + 1)
+            band.SetDescription(name) if named else None
+            band.SetNoDataValue(NODATA); band.WriteArray(part[i])
+
+    for r, c in ((0, 200), (200, 0), (200, 200)):
+        write(r, c, data[:, r:r + 200, c:c + 200], True)
+    for hole, level in ((False, ["OK", "OK", "OK"]), (True, ["OK", "OK", "FAIL"])):
+        mosaic = data.copy()
+        if hole:
+            mosaic[:, 210:230, 380:400] = NODATA
+        write(0, 0, mosaic, False)
+        path = tmp_path / "cov-0000000000-0000000000.tif"
+        df, meta = gio.read_pixels(path)
+        assert "mosaic" in meta["note"] and [x[0] for x in chk.mosaic_against_tiles(path, meta, df)] == level

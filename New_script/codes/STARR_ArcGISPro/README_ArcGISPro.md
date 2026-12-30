@@ -96,6 +96,10 @@ and lists how each covariate is used. GEE exports these bands; GDAL reads
 them. If a raster has generic band names, set them once with
 `gdal_edit`/`arcpy` or re-export from GEE with band names.
 
+**Independent check**: at the end of Step 04 the tool reads rasters, shapefiles and pairs again and recomputes
+weights, classes, tolerances, SMD and vegetation history with other formulas (`starr_check_run.py`, results in
+`run_check.json`). Any `FAIL` line means that the run must not be used, even when it says `DONE`.
+
 ## Outputs
 
 Same layout and files as Colab, under `<output>/STARR_outputs/<run_id>/`:

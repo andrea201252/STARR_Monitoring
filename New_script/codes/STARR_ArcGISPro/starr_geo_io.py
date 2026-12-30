@@ -352,7 +352,7 @@ def _open_raster(path):
     return ds, names, n_tiles, note
 
 
-def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progress=None, band_names=None):
+def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progress=None, band_names=None, alone=False):
     """
     GeoTIFF covariate stack -> (df, meta). One row per valid pixel, in raster order, with grid_row,
     grid_col and one float32 column per band. All the bands are read together, strip by strip: only
@@ -363,10 +363,15 @@ def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progres
     fallback_srs_wkt : CRS assumed when the raster has none (e.g. the one of an exclusion layer).
     progress         : callable(share between 0 and 1, valid pixels so far).
     band_names       : names to use instead of those written in the file.
+    alone            : True = only this file, also when it is one tile of an export.
     """
     import time
     gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS") if _HAS_GDAL else None
-    ds, names, n_tiles, note = _open_raster(path)
+    if alone:
+        ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+        names, n_tiles, note = _names_in_file(ds), 1, ""
+    else:
+        ds, names, n_tiles, note = _open_raster(path)
     names = list(band_names or names)
     gt, srs_wkt = ds.GetGeoTransform(), ds.GetProjection() or fallback_srs_wkt or ""
     width, height = ds.RasterXSize, ds.RasterYSize
@@ -449,6 +454,45 @@ def make_lonlat_projector(srs_wkt, is_geographic):
     raise RuntimeError("Neither GDAL/osr nor pyproj can reproject the raster to "
                        "lon/lat. The ArcGIS Pro Python normally provides both; "
                        "check the raster CRS.")
+
+
+def other_tiles(path):
+    """Original tiles, with band names, in the folder of a raster (the raster itself excluded)."""
+    import glob, os
+    out = []
+    for f in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(str(path))), "*.tif*"))):
+        a, b = TILE_NAME.match(f), TILE_NAME.match(str(path))
+        if a and os.path.basename(f) != os.path.basename(str(path)) and (
+                b is None or os.path.basename(a.group(1)) == os.path.basename(b.group(1))):
+            ds = gdal.Open(f, gdal.GA_ReadOnly)
+            if ds is not None and not _unnamed(_names_in_file(ds)):
+                out.append(f)
+    return out
+
+
+def points_in_shapefile(shp, meta, x, y):
+    """True for the points x, y (CRS of the raster of meta) inside the polygons of shp."""
+    gt = meta["geotransform"]
+    mask = burn_polygons(shp, gt[0], gt[3], meta["pixel_size"], *meta["shape"])
+    col, row = world_to_pixel(gt, x, y)
+    ok = (row >= 0) & (row < mask.shape[0]) & (col >= 0) & (col < mask.shape[1])
+    out = np.zeros(len(col), dtype=bool)
+    out[ok] = mask[row[ok], col[ok]] > 0
+    return out
+
+
+def values_at(path, names, lon, lat, bands, srs_wkt):
+    """{band: values} read one pixel at a time from the raster, from lon/lat (NaN outside the raster)."""
+    ds = _open_raster(path)[0]
+    geographic = bool(srs_wkt and _osr_srs(srs_wkt).IsGeographic())
+    x, y = (lon, lat) if geographic else _reproject_xy(4326, srs_wkt, lon, lat)
+    col, row = world_to_pixel(ds.GetGeoTransform(), x, y)
+    v = np.full((len(col), ds.RasterCount), np.nan)
+    for i, (c, r) in enumerate(zip(col, row)):
+        if 0 <= c < ds.RasterXSize and 0 <= r < ds.RasterYSize:
+            v[i] = ds.ReadAsArray(int(c), int(r), 1, 1).ravel()
+    v[v == GEE_NODATA] = np.nan
+    return {b: v[:, names.index(b)] for b in bands}
 
 
 def points_in_pixels(df, meta, x, y):
