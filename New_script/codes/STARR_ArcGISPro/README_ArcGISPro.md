@@ -82,8 +82,9 @@ to **remove**. They are dissolved into one polygon, saved in `01_extract/`. Acti
 removed from the donor pool. Layers of land to keep do not go there.
 
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
-(`WRB2_CODE`, `SOC_g_kg`, `NDVI_t0`, `elevation`, `slope_deg`, `dist_roads_km`,
-`precip_mm_yr`, `NDVI_<year>`, optional `ecoregion`, `woody_class`). GEE exports these; GDAL reads
+(`TEXTURE_USDA`, `WRB2_CODE`, `ecoregion`, `elevation`, `slope_deg`, `precip_mm_yr`, `NDVI_<year>` for the
+5 years before the start, `woody_class`). The tool computes `NDVI_mean_5yr`, the vegetation history of Table 11,
+and lists how each covariate is used. GEE exports these bands; GDAL reads
 them. If a raster has generic band names, set them once with
 `gdal_edit`/`arcpy` or re-export from GEE with band names.
 

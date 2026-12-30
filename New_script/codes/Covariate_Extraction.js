@@ -16,9 +16,10 @@
 //   Elevation / slope (SRTM)                           elevation, slope_deg   ±200 m / ±10° + SMD
 //   Mean annual precipitation (WorldClim)              precip_mm_yr     SMD
 //   Level-3 ecoregion (RESOLVE ECO_ID)                 ecoregion        exact
-//   NDVI of the 5 years before the start date          NDVI_YYYY        equivalence (Table 11)
+//   NDVI of the 5 years before the start date          NDVI_YYYY        their mean (NDVI_mean_5yr, computed in
+//                                                                       Step 01): PS + SMD + equivalence (Table 11)
 //   NDVI, 2-year composites over the 10 years before   NDVI2_YYYY       pre-trend test (Step 03)
-//   Latest pre-start NDVI                              NDVI_t0          PS + SMD
+//   Latest pre-start NDVI                              NDVI_t0          diagnostic only, NOT in the PS (since 2026-12-30)
 //   5-year NDVI slope                                  NDVI_slope_5yr   diagnostic only, NOT in the PS
 //   Land cover x canopy-height stratum (WorldCover     woody_class      exact (stratification only)
 //     2021, or GLC_FCS30D for starts up to 2021,       landcover_fine, chm_mean_m: audit only
@@ -33,7 +34,7 @@
 // NEW IN v11 (thread "Rivedere la pipeline e testarla su dati reali", 2026-12-28):
 //   - Pre-trend test over PRETREND_YEARS = 10 pre-start years, one 2-year composite every
 //     2 years (NDVI2_<last year of the pair>). Those years are not used by the matching,
-//     except through NDVI_t0 and the Table 11 5-year mean, so the test is no longer circular.
+//     except through the Table 11 5-year mean, so the test is no longer circular.
 //   - NDVI_slope_5yr stays as an audit band but is no longer a propensity-score covariate.
 //   - Dynamic World removed (Andrea: not accurate enough for African landscapes). Woody
 //     stratum = land-cover group x canopy-height class (CHM_SOURCE, GLAD 30 m default). Land cover = the project's
@@ -713,7 +714,7 @@ var covStackCore = ndviT0
 covStackCore = covStackCore.updateMask(studyArea).toFloat();
 
 // Continuous covariates (SMD in Step 02): used for the statistics below.
-// NDVI_slope_5yr is not here: it is no longer a matching covariate (v11).
+// Statistics only: the matching uses the mean of the 5 NDVI_<year> bands, not NDVI_t0 or NDVI_slope_5yr.
 var CONTINUOUS_BANDS = ['NDVI_t0', 'elevation', 'slope_deg', 'precip_mm_yr'];
 if (soc !== null)          CONTINUOUS_BANDS.push('SOC_g_kg');
 
@@ -918,7 +919,7 @@ var sourceRows = ndviYears.map(function (n) {
     p.start + ' to ' + p.end + ' (end excluded), ' + PRETREND_STEP_YEARS + ' seasonal windows pooled',
     '30 m', NDVI_PROCESSING, 'General vegetation index: proxy of the woody-biomass trend (A1.4.2)');
 })).concat([
-  source('NDVI_t0', 'continuous', 'USGS', LANDSAT_SOURCE,
+  source('NDVI_t0', 'audit only (not a PS covariate)', 'USGS', LANDSAT_SOURCE,
     preStartWindow(1).start + ' to ' + preStartWindow(1).end + ' (end excluded)', '30 m',
     NDVI_PROCESSING, 'Same image as NDVI_' + (T0_YEAR - 1)),
   source('NDVI_slope_5yr', 'audit only (not a PS covariate)', 'USGS', LANDSAT_SOURCE,

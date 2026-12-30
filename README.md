@@ -340,8 +340,8 @@ Bands written by `New_script/codes/Covariate_Extraction.js` (v12, STARR v1.0):
 
 | Band | Content | Use in Step 02 |
 |---|---|---|
-| `NDVI_YYYY` (5 bands) | NDVI of the 5 years before the start date | equivalence test, pre-trend |
-| `NDVI_t0`, `NDVI_slope_5yr` | latest NDVI before the start date, 5-year slope | SMD |
+| `NDVI_YYYY` (5 bands) | NDVI of the 5 years before the start date. Step 01 adds their mean, `NDVI_mean_5yr` (Table 11, vegetation history) | mean: propensity score, SMD, equivalence test; yearly values: pre-trend |
+| `NDVI_t0`, `NDVI_slope_5yr` | latest NDVI before the start date, 5-year slope | diagnostic only, not matched on |
 | `elevation`, `slope_deg` | SRTM | ±200 m, ±10°, SMD |
 | `precip_mm_yr` | mean annual precipitation | SMD |
 | `TEXTURE_USDA` | USDA texture class of the dominant soil (HWSD2) | exact |
@@ -527,8 +527,8 @@ Purpose: build the matched reference set required by STARR v1.0 §7.3.4.5 and A1
 
 1. Loads the specification (`DEFAULT_SPEC`, or the JSON in `STARR_SPEC_PATH`). If `STARR_REGISTERED_SPEC` points to the registered specification, any difference stops the run.
 2. Loads Activity Area and donor pixels from Step 01; reads the texture class from `TEXTURE_USDA` (or maps it from `WRB2_CODE` in older rasters).
-3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, and tenure when a band exists (without it the run goes on and records `tenure_not_matched`; it is not recorded if tenure is declared uniform, or in a diagnostic run).
-4. Fits a logistic propensity model (IRLS, numpy/scipy only) on all continuous covariates.
+3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, 5-year mean NDVI, and tenure when a band exists (without it the run goes on and records `tenure_not_matched`; it is not recorded if tenure is declared uniform, or in a diagnostic run).
+4. Fits a logistic propensity model (IRLS, numpy/scipy only) on the continuous covariates of Table 11: elevation, slope, mean annual precipitation, `NDVI_mean_5yr`.
 5. Caliper on the logit PS: `0.2 × pooled SD` (Austin 2011) unless a fixed value is registered.
 6. Matches each Activity Area pixel to its k nearest donors on the logit PS inside exact strata (texture, ecoregion, tenure, woody class), with replacement, and checks elevation ±200 m and slope ±10° pair by pair.
 7. Balance: SMD < 0.1 on every continuous covariate, Activity Area vs matching-weighted reference set.

@@ -49,6 +49,7 @@ from rasterio.windows import Window
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import starr_exclusions as excl
+import starr_preregistration as prereg
 
 import matplotlib
 
@@ -914,6 +915,14 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         donor_df, excl_audit["eligible"] = keep_eligible(donor_df, _eligible, crs_src, pixel_size)
     _purge(label="after the donor exclusions")
 
+    # ── COVARIATES OF TABLE 11 ────────────────────────────────────────
+    veg_years = prereg.add_vegetation_history(proj_df, t0_year)
+    veg_years = prereg.add_vegetation_history(donor_df, t0_year) and veg_years
+    cont_covs = prereg.table11_continuous(proj_df.columns)
+    print("\n[3c] Matching covariates (Table 11)")
+    for line in prereg.describe_table11(proj_df.columns, veg_years):
+        print(f"    {line}")
+
     # ── METADATA ──────────────────────────────────────────────────────
     tr_dict = None
     if proj_transform is not None:
@@ -932,6 +941,7 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         "t0_year":               t0_year,
         "trend_years":           len(year_list),
         "continuous_covariates": cont_covs,
+        "vegetation_history_years": veg_years,
         "output_format":         OUTPUT_FORMAT,
         "crs_src":               crs_src,
         "pixel_size_m":          pixel_size,

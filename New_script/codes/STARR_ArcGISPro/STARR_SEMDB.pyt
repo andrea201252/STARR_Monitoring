@@ -384,7 +384,13 @@ class STARRBaselineTool(object):
             meta["t0_year"] = t0_year
             arcpy.AddMessage(f"  Project pixels : {len(proj_df):,}")
             arcpy.AddMessage(f"  Donor pixels   : {len(donor_df):,}")
-            arcpy.AddMessage(f"  Covariates     : {meta.get('continuous_covariates')}")
+            veg_years = s02.prereg.add_vegetation_history(proj_df, t0_year)
+            veg_years = s02.prereg.add_vegetation_history(donor_df, t0_year) and veg_years
+            meta["continuous_covariates"] = s02.prereg.table11_continuous(proj_df.columns)
+            meta["vegetation_history_years"] = veg_years
+            arcpy.AddMessage("  Matching covariates (Table 11):")
+            for line in s02.prereg.describe_table11(proj_df.columns, veg_years):
+                arcpy.AddMessage(f"    {line}")
 
             pixel_ha = gio.raster_pixel_area_ha_gdal(project_raster)
             pa_all = proj_df[["lon", "lat"]].copy()      # none of these can be a donor

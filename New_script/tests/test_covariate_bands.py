@@ -20,10 +20,9 @@ sys.path.insert(0, str(V5))
 NODATA = -9999.0
 N = 90
 CATEGORICAL = ["WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class"]
-CONTINUOUS = ["NDVI_t0", "elevation", "slope_deg", "precip_mm_yr",
-              "dist_roads_km", "canopy_height_m"]
-# v11: exported for audit, never a propensity-score covariate
-AUDIT_ONLY = ["NDVI_slope_5yr"]
+# Table 11, and nothing else, enters the propensity score
+CONTINUOUS = ["elevation", "slope_deg", "precip_mm_yr", "NDVI_mean_5yr"]
+AUDIT_ONLY = ["NDVI_t0", "NDVI_slope_5yr", "dist_roads_km", "canopy_height_m"]
 
 
 def load(path, name):
@@ -93,7 +92,28 @@ def test_categorical_bands_stay_out_of_the_propensity_score(run):
     _, _, meta, _, summary = run
     assert meta["t0_year"] == 2025
     assert sorted(meta["continuous_covariates"]) == sorted(CONTINUOUS)
+    assert sorted(summary["ps_covariates"]) == sorted(CONTINUOUS)
     assert not set(summary["ps_covariates"]) & set(CATEGORICAL + AUDIT_ONLY)
+
+
+def test_vegetation_history_is_the_mean_of_the_five_years_before_the_start(run):
+    proj, donor, meta, *_ = run
+    years = [f"NDVI_{y}" for y in range(2020, 2025)]
+    assert meta["vegetation_history_years"] == list(range(2020, 2025))
+    for df in (proj, donor):                       # one missing year in 10 donor pixels: mean of the other four
+        assert np.allclose(df["NDVI_mean_5yr"], df[years].mean(axis=1), atol=1e-6)
+
+
+def test_vegetation_history_needs_every_year_and_four_valid_values():
+    import pandas as pd
+    import starr_preregistration as prereg
+    df = pd.DataFrame({f"NDVI_{y}": [0.4, np.nan if y < 2015 else 0.5, np.nan if y == 2013 else 0.6]
+                       for y in range(2013, 2018)})
+    assert prereg.add_vegetation_history(df, 2018) == [2013, 2014, 2015, 2016, 2017]
+    assert np.isnan(df["NDVI_mean_5yr"][1]) and np.allclose(df["NDVI_mean_5yr"][[0, 2]], [0.4, 0.6])
+    short = df.drop(columns=["NDVI_2013", "NDVI_mean_5yr"])
+    assert prereg.add_vegetation_history(short, 2018) == [] and "NDVI_mean_5yr" not in short
+    assert any("Vegetation history" in r and r.endswith("MISSING") for r in prereg.describe_table11(short.columns))
 
 
 def test_categorical_bands_are_matched_exactly(run):

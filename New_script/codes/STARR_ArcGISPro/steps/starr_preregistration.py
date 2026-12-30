@@ -44,7 +44,8 @@ from scipy import stats
 
 METHODOLOGY_REF = "GS4GG PAA M400-20 STARR v1.0 (23/12/2026), Track 1 SEMDB (Section 7.3.4, Annex 1)"
 SPEC_FILENAME = "matching_specification.json"
-SPEC_VERSION = "starr-v1.0-track1-spec-4"
+SPEC_VERSION = "starr-v1.0-track1-spec-5"
+VEG_HISTORY = "NDVI_mean_5yr"          # Table 11: mean NDVI of the 5 years before the start date
 
 # ════════════════════════════════════════════════════════════════════════
 # DEFAULT PRE-REGISTERED SPECIFICATION
@@ -81,10 +82,14 @@ DEFAULT_SPEC = {
         "algorithm": "propensity_score_nearest_neighbour",
         "reference": "Austin (2011) Multivariate Behavioral Research 46(3):399-424",
         "ps_model": "logistic_regression_irls",
-        "ps_covariates": "all_continuous_from_step01",  # or an explicit list
+        # Table 11, continuous covariates (spec-5, Andrea, 2026-12-30). NDVI_t0, the last
+        # pre-start year alone, is out: Table 11 asks for the 5-year mean. Soil texture and
+        # ecoregion are matched exactly (categorical_exact). "all_continuous_from_step01" is
+        # still accepted; additional covariates need a justification in the PDD (7.3.4.5).
+        "ps_covariates": ["elevation", "slope_deg", "precip_mm_yr", "NDVI_mean_5yr"],
         # NDVI_slope_5yr is excluded: matching on the pre-activity slope would make the
         # Step 03 pre-trend test pass by construction (spec-2, 2026-12-28).
-        "ps_covariates_excluded": ["pixel_area_ha", "ndvi_valid_years", "NDVI_slope_5yr",
+        "ps_covariates_excluded": ["pixel_area_ha", "ndvi_valid_years", "NDVI_t0", "NDVI_slope_5yr",
                                    "landcover_fine", "chm_mean_m"],
         "transformations": "z-score standardisation of each PS covariate",
         "ps_ridge_lambda": 1e-6,
@@ -135,7 +140,7 @@ DEFAULT_SPEC = {
         # §7.3.4.9-10 / A1.3.5. Andrea (2026-12-29): the STARR minimum of 5 pre-start years,
         # annual NDVI (GEE bands NDVI_<year>); 10 years of Landsat cost too much and are not
         # required. The yearly NDVI levels and the slope stay OUT of the propensity score
-        # (only NDVI_t0 is in it), so the test is not circular by construction.
+        # (only their 5-year mean is in it), so the test is not circular by construction.
         "variable_prefix": "NDVI_",              # "NDVI2_" = 2-year composites; "AGB_" if annual woody-biomass bands exist
         "period_years": 1,                       # years per observation of the series
         "min_years": 5,                          # years covered by the window (STARR minimum: 5)
@@ -174,6 +179,57 @@ DEFAULT_SPEC = {
     },
     "random_seed": 42,
 }
+
+
+# ════════════════════════════════════════════════════════════════════════
+# TABLE 11 COVARIATES
+# ════════════════════════════════════════════════════════════════════════
+
+def add_vegetation_history(df, t0_year, spec=None):
+    """Adds NDVI_mean_5yr = mean of the annual NDVI bands of the 5 years before the start date
+    (NaN with fewer than min_valid_years_per_unit valid years). Returns the years used, or []
+    when a year has no band: the column is then not created."""
+    cfg = (spec or DEFAULT_SPEC)["pre_activity_vegetation"]
+    if t0_year is None:
+        return []
+    years = list(range(int(t0_year) - int(cfg["years_before_start"]), int(t0_year)))
+    cols = [f"{cfg['index_prefix']}{y}" for y in years]
+    if any(c not in df.columns for c in cols):
+        return []
+    total, count = np.zeros(len(df)), np.zeros(len(df), dtype=np.int16)
+    for c in cols:                                   # one band at a time: low RAM on large donor pools
+        v = df[c].to_numpy(dtype=np.float64)
+        ok = np.isfinite(v)
+        total[ok] += v[ok]
+        count += ok
+    enough = count >= int(cfg["min_valid_years_per_unit"])
+    df[VEG_HISTORY] = np.where(enough, total / np.maximum(count, 1), np.nan)
+    return years
+
+
+def table11_continuous(columns):
+    """Continuous covariates of Table 11 present in the table."""
+    return [c for c in ("elevation", "slope_deg", "precip_mm_yr", VEG_HISTORY) if c in set(columns)]
+
+
+def describe_table11(columns, years=()):
+    """Lines that say how each covariate of Table 11 is used and which band gives it."""
+    have = set(columns)
+    texture = "TEXTURE_USDA" if "TEXTURE_USDA" in have else ("WRB2_CODE" if "WRB2_CODE" in have else None)
+    tenure = next((c for c in ("tenure", "tenure_status", "Tenure", "TENURE") if c in have), None)
+    span = f"{min(years)}-{max(years)}" if years else "5 years before the start"
+    rows = [
+        ("Soil texture class", "same class (exact)", texture),
+        ("Level-3 ecoregion", "same ecoregion (exact)", "ecoregion"),
+        ("Elevation", "each pair within 200 m; SMD < 0.10", "elevation"),
+        ("Slope", "each pair within 10 degrees; SMD < 0.10", "slope_deg"),
+        ("Precipitation (annual mean)", "SMD < 0.10", "precip_mm_yr"),
+        (f"Vegetation history ({span})", "mean NDVI: equivalence test; SMD < 0.10", VEG_HISTORY),
+        ("Woody type and structure", "same class (exact), Section 7.3.4.6", "woody_class"),
+        ("Tenure", "same status (exact)" if tenure else "not in the raster: evidence in the PDD", tenure),
+    ]
+    return [f"{name:<33s}{use:<43s}{band if band in have else '-' if name == 'Tenure' else 'MISSING'}"
+            for name, use, band in rows]
 
 
 # ════════════════════════════════════════════════════════════════════════

@@ -15,9 +15,9 @@ What this step does
     specification is provided (env STARR_REGISTERED_SPEC) the run stops when the
     active specification differs from it: no specification search.
  2. Estimates the propensity score (logistic regression, IRLS) of being an
-    Activity Area pixel on the z-scored continuous covariates (§7.3.4.5, A1.3.2).
-    Mean annual precipitation is a PS covariate and must pass the SMD test
-    (Table 11).
+    Activity Area pixel on the z-scored continuous covariates of Table 11
+    (§7.3.4.5, A1.3.2): elevation, slope, mean annual precipitation and
+    NDVI_mean_5yr, the mean NDVI of the 5 years before the start date.
  3. Matches each Activity Area pixel to its nearest donor(s) on the logit PS,
     within the pre-declared caliper (footnote 3), inside exact strata of the
     categorical covariates (soil texture class, tenure, ecoregion and, when
@@ -767,6 +767,10 @@ def run_matching_step(base_dirs=None, output_dir=None,
         print(f"{'=' * 60}")
 
     # ── covariates ──
+    # Vegetation history of Table 11, for Step 01 tables written before spec-5.
+    for df in (proj_df, donor_df):
+        if prereg.VEG_HISTORY not in df.columns:
+            prereg.add_vegetation_history(df, meta.get("t0_year"), spec)
     excl = set(m.get("ps_covariates_excluded") or [])
     if m["ps_covariates"] == "all_continuous_from_step01":
         covs = [c for c in (meta.get("continuous_covariates") or [])
@@ -785,7 +789,8 @@ def run_matching_step(base_dirs=None, output_dir=None,
         if miss:
             raise RuntimeError(
                 f"STEP 02 blocked: {name} misses mandatory columns {miss} "
-                "(STARR Table 11: texture, elevation, slope, mean annual precipitation). "
+                "(STARR Table 11: texture, elevation, slope, mean annual precipitation, and "
+                "NDVI_mean_5yr, computed from the NDVI_<year> bands of the 5 years before the start). "
                 "Export them from GEE (Covariate_Extraction.js) and re-run Step 01.")
 
     usda = "TEXTURE_USDA" in proj_df.columns and "TEXTURE_USDA" in donor_df.columns
