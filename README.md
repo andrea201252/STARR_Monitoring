@@ -862,14 +862,19 @@ BIOMASS_TO_CARBON_FRACTION = 0.47
 
 ## 11.3b Biomass from GEDI L4A and Satellite Embedding
 
-`New_script/codes/STARR_Biomass_Monitoring.ipynb` is stand-alone: all its code is inside, it imports no STARR script and no tool calls it. It reads `twin_tested_pixels.parquet` of a locked run and ends with the values to copy into Step 05 (`values_for_step05.json`). It reads tables only, never embedding images: GEDI footprints from the vector tables `LARSE/GEDI/GEDI04_A_002`, and the embedding of the locked pixels.
+`New_script/codes/STARR_Biomass_Monitoring.ipynb` is stand-alone and works for any project: only §1 is edited, then *Run all*. It stops with a message when something is missing and resumes from the finished work. Earth Engine only writes CSV tables: GEDI footprints from the vector tables `LARSE/GEDI/GEDI04_A_002`, and the embedding of the pixels to map. The model (ridge, LightGBM or XGBoost, chosen by spatial CV) runs in Colab.
+
+- **Part A, region** (before or during Steps 01-04): training, independent validation, signal check, biomass maps of the donor pool at the two dates, by 30 km zones. Each CSV is deleted after use unless `KEEP_CSV = True`.
+- **Part B, baseline** (after the lock): bias at the locked pixels, field plots, prediction error, values for Step 05. It needs `twin_tested_pixels` of the locked run.
 
 ```text
-04b_biomass_monitoring/
-├── AGB_DONOR_<year>_GEDI_EMB.tif, AGB_PROJECT_<year>_GEDI_EMB.tif   (Mg/ha, 30 m, locked pixels only)
+<OUT_DIR>/
+├── AGB_DONOR_<year>_GEDI_EMB.tif, AGB_PROJECT_<year>_GEDI_EMB.tif   (Mg/ha, 30 m, locked pixels, bias corrected)
+├── values_for_step05.json, carbon_model_report.json                  (values to copy; Annex 9 table, open issues)
 ├── carbon_model.joblib, carbon_model_specification.json              (frozen model, SHA-256: A1.5.2)
-├── carbon_model_report.json                                          (Annex 9 table, open issues)
-└── validation_by_*.csv, validation_scatter.png                       (A1.5.3)
+├── model_selection.joblib                                            (saved CV and model, reused by later runs)
+├── validation_by_*.csv, validation_scatter.png                       (A1.5.3)
+└── mappa_regione/AGB_<year>_region_raw.tif, _region_corrected.tif    (whole region)
 ```
 
 The bias correction is already in the rasters, date by date, so `bias_tC_ha` stays `None` in Step 05. Without field plots the report keeps A1.5.5 as an open issue. Values marked `PROPOSAL` in `DEFAULT_BIOMASS_SPEC` (§2 of the notebook) must be confirmed before ΔC_ref is examined.
