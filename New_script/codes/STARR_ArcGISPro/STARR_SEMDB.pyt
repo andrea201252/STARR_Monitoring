@@ -48,6 +48,13 @@ CAT_AGB = "Baseline: biomass rasters (Step 05)"
 CAT_ERR = "Baseline: model error and quality checks (Step 05)"
 
 
+DECIMAL_FIELDS = (                # every field of type GPDouble
+    "ra_bandwidth_m", "ra_core_weight_pct", "project_area_ha", "min_monitoring_period_years",
+    "biomass_to_carbon_fraction", "root_to_shoot_ratio", "carbon_model_prediction_se",
+    "carbon_model_rmse_tC_ha", "carbon_model_bias_tC_ha", "carbon_model_bias_se_tC_ha", "block_size_m",
+    "luc_map_overall_accuracy", "ra_cloud_cover_pct")
+
+
 def _adder(params):
     """add(name, label, datatype, ...) appends a field to params."""
     def add(name, label, dtype, default=None, optional=False, filter_list=None, category=None, multi=False):
@@ -99,6 +106,48 @@ STEP05_FIELDS = ("t0_year previous_monitoring_year monitoring_year project_area_
                  "luc_map_overall_accuracy ra_cloud_cover_pct").split()
 
 
+def _number(text):
+    """Number written with a point or a comma. ArcGIS Pro in Italian (French, Spanish...) shows 0,47 and gives the
+    script 0.0: the decimals after the comma are lost. The text of the field is always complete."""
+    s = str(text).strip().replace("\u00a0", "").replace(" ", "").replace("'", "")
+    if "," in s and "." in s:                               # the last one separates the decimals
+        s = s.replace("." if s.rfind(",") > s.rfind(".") else ",", "")
+    return float(s.replace(",", "."))
+
+
+def _value(param):
+    """Value of a field; decimal numbers are read from the text."""
+    if param.name in DECIMAL_FIELDS:
+        return _number(param.valueAsText) if param.valueAsText not in (None, "", "#") else None
+    return param.value
+
+
+# Limits outside which a number is certainly a typing error.
+NUMBER_LIMITS = {"biomass_to_carbon_fraction": (0.3, 0.6), "root_to_shoot_ratio": (0.0, 3.0), "luc_map_overall_accuracy": (0.0, 1.0),
+                 "ra_cloud_cover_pct": (0.0, 100.0), "ra_core_weight_pct": (1.0, 100.0)}
+
+
+def _check_numbers(p):
+    for n, q in p.items():
+        try:
+            v = _value(q)
+        except ValueError:
+            q.setErrorMessage(f"'{q.valueAsText}' is not a number.")
+            continue
+        low, high = NUMBER_LIMITS.get(n, (None, None))
+        if v is not None and low is not None and not low <= v <= high:
+            q.setErrorMessage(f"{v:g} is not possible here: write a number between {low:g} and {high:g}.")
+
+
+def _stop_on_wrong_numbers(arcpy, parameters):
+    """Same limits when the tool runs; writes in the log the numbers as they were read."""
+    read = {q.name: _value(q) for q in parameters if q.name in DECIMAL_FIELDS and q.valueAsText}
+    for n, (low, high) in NUMBER_LIMITS.items():
+        if n in read and not low <= read[n] <= high:
+            raise RuntimeError(f"Field '{n}': read {read[n]:g}, it must be between {low:g} and {high:g}.")
+    arcpy.AddMessage("Numbers read: " + "; ".join(f"{n}={v:g}" for n, v in read.items()))
+
+
 def _check_step05_fields(p):
     """Messages shown next to the fields before the run."""
     t0, prev, year = (p[n].value for n in ("t0_year", "previous_monitoring_year", "monitoring_year"))
@@ -114,12 +163,13 @@ def _check_step05_fields(p):
     for n in ("agb_control_t0", "agb_control_y", "agb_project_t0", "agb_project_y"):
         if not p[n].valueAsText:
             p[n].setErrorMessage("Step 05 needs this biomass raster.")
-    if not p["project_area_ha"].value or float(p["project_area_ha"].value) <= 0:
+    if not _value(p["project_area_ha"]) or _value(p["project_area_ha"]) <= 0:
         p["project_area_ha"].setErrorMessage("Write the net Activity Area in hectares.")
     limit = 9 if p["phase1_exception"].value else 4
-    if p["min_monitoring_period_years"].value and float(p["min_monitoring_period_years"].value) > limit:
+    if _value(p["min_monitoring_period_years"]) and _value(p["min_monitoring_period_years"]) > limit:
         p["min_monitoring_period_years"].setErrorMessage(f"Phase 2 starts at the latest in Year {limit}.")
-    no_error = p["carbon_model_prediction_se"].value is None and p["carbon_model_rmse_tC_ha"].value is None
+    _check_numbers(p)
+    no_error = not p["carbon_model_prediction_se"].valueAsText and not p["carbon_model_rmse_tC_ha"].valueAsText
     if no_error and not p["diagnostic_run"].value:
         p["carbon_model_prediction_se"].setErrorMessage(
             "Write the model error here, or the RMSE in the next field: STARR requires it in UNC_BSL (A1.5.1).")
@@ -323,7 +373,7 @@ class STARRBaselineTool(object):
         p = {q.name: q for q in parameters}
 
         def val(name):
-            return p[name].value
+            return _value(p[name])
 
         def sval(name):
             v = p[name].valueAsText
@@ -366,6 +416,7 @@ class STARRBaselineTool(object):
             arcpy.AddMessage("=" * 64)
             arcpy.AddMessage(f"STARR SEMDB | {project_name} | {run_id_full}")
             arcpy.AddMessage("=" * 64)
+            _stop_on_wrong_numbers(arcpy, parameters)
             arcpy.AddMessage("Fields: " + "; ".join(f"{q.name}={q.valueAsText}" for q in parameters if q.valueAsText))
 
             backend = _install_parquet_fallback()
@@ -464,6 +515,7 @@ class STARRBaselineTool(object):
                 clock("Activity Area exclusions")
             net_ha = len(proj) * pixel_ha
             meta["pixel_area_ha"] = pixel_ha
+            meta["activity_area_net_ha"] = round(net_ha, 4)
             arcpy.AddMessage(f"  Net Activity Area (valid pixels): {net_ha:,.1f} ha")
             if run_step_05 and project_area_ha and abs(net_ha - project_area_ha) > 0.05 * project_area_ha:
                 arcpy.AddWarning(f"  'Activity Area, net' is {project_area_ha:,.1f} ha but the valid pixels cover "
@@ -677,7 +729,7 @@ class STARRStep05Tool(object):
         p = {q.name: q for q in parameters}
 
         def val(n):
-            return p[n].value
+            return _value(p[n])
 
         def sval(n):
             v = p[n].valueAsText
@@ -703,6 +755,18 @@ class STARRStep05Tool(object):
             arcpy.AddMessage("=" * 64)
             arcpy.AddMessage(f"STARR — Step 05 only | {project_name} | {run_id}")
             arcpy.AddMessage("=" * 64)
+            _stop_on_wrong_numbers(arcpy, parameters)
+            locked = _read_json(os.path.join(run_folder, "04_reference_area", "reference_area_FINAL_manifest.json")) or {}
+            start = (locked.get("baseline_validity_period") or {}).get("start_year")
+            if start and int(start) != t0_year:
+                raise RuntimeError(f"'T0 year' is {t0_year}, but the locked run starts in {start}: with another year the years in Phase 2 "
+                                   "are wrong. Write the start year of the locked run.")
+            net = locked.get("activity_area_net_ha")
+            if net and abs(net - project_area_ha) > 0.01 * net:
+                arcpy.AddWarning(f"  'Activity Area, net' is {project_area_ha:,.1f} ha, but Step 01 found {net:,.1f} ha: check the field.")
+            if val("carbon_model_prediction_se") is None:
+                arcpy.AddWarning("  'Model error of the mean change' is empty: the error is approximated from the RMSE and is usually too "
+                                 "small. Write the value of values_for_step05.json (Model prediction SE of the mean rate).")
             backend = _install_parquet_fallback()
             arcpy.AddMessage(f"Parquet backend: {backend}")
             gio = _load("starr_geo_io", "starr_geo_io.py")
@@ -895,6 +959,7 @@ def _build_reference_manifest(twin_pixels, meta, project_name, run_id,
         "matching_specification_sha256": ms.get("specification_sha256"),
         "matching_valid": ms.get("matching_valid"),
         "compliance_issues": ms.get("compliance_issues"),
+        "activity_area_net_ha": meta.get("activity_area_net_ha"),
         "twin_test_compliant": (twin_report or {}).get("twin_test_compliant"),
         "files_sha256": sha,
     }

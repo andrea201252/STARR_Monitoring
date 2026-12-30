@@ -67,3 +67,31 @@ def test_a_new_run_does_not_use_modules_left_in_memory(monkeypatch):
     s02 = toolbox._load("s02", "02_STARR_matching_data_weights.py", toolbox._STEPS)
     assert Path(s02.prereg.__file__) == ARC / "steps" / "starr_preregistration.py"
     assert hasattr(s02.prereg, "add_vegetation_history")
+
+
+@pytest.mark.parametrize("text, number", [("0,47", 0.47), ("0.47", 0.47), ("10.618,9", 10618.9), ("10,618.9", 10618.9),
+                                          ("10618,9", 10618.9), ("4000", 4000.0), ("0,313", 0.313), ("1 200,5", 1200.5)])
+def test_numbers_with_a_comma_keep_their_decimals(text, number):
+    assert mth.load_toolbox()._number(text) == pytest.approx(number)
+
+
+def test_decimal_fields_are_read_from_the_text_and_checked():
+    """ArcGIS Pro in Italian: the field shows 0,47 and .value gives 0.0."""
+    toolbox = mth.load_toolbox()
+    tool = toolbox.STARRStep05Tool()
+    p = {q.name: q for q in tool.getParameterInfo()}
+
+    class Field:
+        def __init__(self, name, text, value):
+            self.name, self.valueAsText, self.value, self.error = name, text, value, None
+
+        def setErrorMessage(self, m):
+            self.error = m
+
+    every = [q for c in toolbox.Toolbox().tools for q in c().getParameterInfo()]
+    assert p and set(toolbox.DECIMAL_FIELDS) == {q.name for q in every if q.datatype == "GPDouble"}
+    f = Field("biomass_to_carbon_fraction", "0,47", 0.0)
+    assert toolbox._value(f) == 0.47
+    bad = {n: Field(n, t, 0.0) for n, t in (("biomass_to_carbon_fraction", "47"), ("root_to_shoot_ratio", "0,4"), ("block_size_m", "abc"))}
+    toolbox._check_numbers(bad)
+    assert bad["biomass_to_carbon_fraction"].error and bad["block_size_m"].error and not bad["root_to_shoot_ratio"].error
