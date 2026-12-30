@@ -11,7 +11,7 @@ equivalence test → reference-area lock (10-year Baseline Validity Period, SHA-
 | Requirement | Where |
 |---|---|
 | Pre-registered matching spec, frozen with SHA-256; spec search refused (§7.3.3(d), A1.2) | `steps/starr_preregistration.py`, `02_matching/matching_specification.json`, tool fields *Matching specification JSON* / *Registered …* |
-| Propensity-score matching, caliper on logit PS (§7.3.4.5, A1.3.2, footnote 3) | Step 02 |
+| Propensity-score matching: nearest in Mahalanobis distance within the caliper on logit PS (§7.3.4.5, A1.3.2, footnote 3) | Step 02 |
 | Exact texture and ecoregion, tenure when a band exists; elevation ±200 m, slope ±10° (Table 11) | Step 02 |
 | SMD < 0.10 for every continuous covariate incl. mean annual precipitation (§7.3.4.7) | Step 02 `SMD_table.csv` |
 | Pre-activity NDVI equivalence (TOST, pre-registered margin) (Table 11) | Step 02 `pre_activity_vegetation_equivalence.json` |

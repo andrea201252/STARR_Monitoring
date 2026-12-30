@@ -1,0 +1,5 @@
+{
+  "_note": "Idiofa_Lobi, 2026-12-30. Unit slopes are correlated up to about 3.5 km (Step 03): the standard errors use blocks of 4 km instead of 1 km. To be fixed before looking at any outcome.",
+  "pre_activity_vegetation": {"cluster_block_m": 4000.0},
+  "pre_trend": {"cluster_block_m": 4000.0}
+}

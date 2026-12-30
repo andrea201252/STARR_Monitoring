@@ -44,7 +44,7 @@ from scipy import stats
 
 METHODOLOGY_REF = "GS4GG PAA M400-20 STARR v1.0 (23/12/2026), Track 1 SEMDB (Section 7.3.4, Annex 1)"
 SPEC_FILENAME = "matching_specification.json"
-SPEC_VERSION = "starr-v1.0-track1-spec-5"
+SPEC_VERSION = "starr-v1.0-track1-spec-6"
 VEG_HISTORY = "NDVI_mean_5yr"          # Table 11: mean NDVI of the 5 years before the start date
 
 # ════════════════════════════════════════════════════════════════════════
@@ -79,8 +79,14 @@ DEFAULT_SPEC = {
     },
     "matching": {
         # §7.3.4.5 / A1.3.2: propensity-score matching is prescribed.
-        "algorithm": "propensity_score_nearest_neighbour",
-        "reference": "Austin (2011) Multivariate Behavioral Research 46(3):399-424",
+        # spec-6 (2026-12-30): among the donors of the exact stratum that respect the propensity-score
+        # caliper and the Table 11 tolerances, the nearest in Mahalanobis distance on the PS covariates.
+        # The nearest on the score alone ("propensity_score_nearest_neighbour", still accepted) left
+        # SMD > 0.10: with one score for the whole region, pixels with the same score in a stratum can
+        # have different elevation and rainfall. Decided on covariate balance only, no outcome used.
+        "algorithm": "mahalanobis_within_propensity_caliper",
+        "reference": "Rosenbaum & Rubin (1985) The American Statistician 39(1):33-38; caliper: "
+                     "Austin (2011) Multivariate Behavioral Research 46(3):399-424",
         "ps_model": "logistic_regression_irls",
         # Table 11, continuous covariates (spec-5, Andrea, 2026-12-30). NDVI_t0, the last
         # pre-start year alone, is out: Table 11 asks for the 5-year mean. Soil texture and
@@ -102,7 +108,7 @@ DEFAULT_SPEC = {
         # PROPOSAL: variable ratio up to 1, with replacement.
         "ratio_k": 1,
         "replacement": True,
-        "candidate_window": 150,                 # nearest PS candidates screened per unit
+        "candidate_window": 150,                 # nearest candidates screened per unit
         "order_seed": 42,                        # used only without replacement
         "missing_data": "complete_case_on_ps_covariates_and_mandatory_covariates",
         "categorical_exact": ["texture_class", "tenure", "ecoregion", "woody_class"],
@@ -248,6 +254,24 @@ def add_vegetation_history(df, t0_year, spec=None):
 def table11_continuous(columns):
     """Continuous covariates of Table 11 present in the table."""
     return [c for c in ("elevation", "slope_deg", "precip_mm_yr", VEG_HISTORY) if c in set(columns)]
+
+
+def land_cover_of_strata(codes, woody_class):
+    """(map behind the woody strata, warning or None), from the bands landcover_fine and woody_class."""
+    v = np.asarray(codes, dtype=np.float64)
+    v = set(np.unique(np.rint(v[np.isfinite(v)])).astype(int).tolist())
+    if not v:
+        return None, None
+    listed = ", ".join(map(str, sorted(v)))
+    if max(v) < 10:
+        return f"map of the project (codes {listed})", None
+    name = "ESA WorldCover" if v <= {10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100} else "GLC_FCS30D"
+    w = np.asarray(woody_class, dtype=np.float64)
+    trees = 100.0 * float(np.isin(np.floor(w / 10.0), (2, 3)).mean())
+    return f"{name} (codes {listed})", (
+        f"The woody strata come from the global map {name}, not from the T0 land-cover map of the project: "
+        f"{trees:.0f} % of the Activity Area is in a tree-cover stratum. Set LULC_T0_ASSET and LULC_T0_TYPE = 'lulc' "
+        "in the GEE Settings and export the covariates again, so that strata and forest mask use the same map.")
 
 
 def describe_table11(columns, years=()):

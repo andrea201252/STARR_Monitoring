@@ -8,7 +8,7 @@ Google Earth Engine prepares only the donor pool (host region minus forest at T0
 
 | Topic | STARR v1.0 rule | Where |
 |---|---|---|
-| Matching method | Propensity score matching (logit PS, caliper on the PS scale declared ex ante); Mahalanobis KNN removed | Step 02, §7.3.4.5, A1.3.2 |
+| Matching method | Propensity score matching: nearest donor in Mahalanobis distance within the PS caliper declared ex ante (Rosenbaum & Rubin 1985) | Step 02, §7.3.4.5, A1.3.2 |
 | Pre-registration | Whole matching specification frozen before outcomes (`matching_specification.json` + SHA-256; `STARR_REGISTERED_SPEC` enforces it) | `starr_preregistration.py`, §7.3.3(d), A1.2.1 |
 | Table 11 | Texture, L3 ecoregion exact (tenure only when a tenure band exists); elevation ±200 m; slope ±10°; MAP under SMD < 0.1; pre-activity NDVI equivalence (TOST) + woody structure evidence | Step 02 |
 | Balance | SMD < 0.1 on every continuous covariate; failure → design invalid (no trimming) | Step 02, §7.3.4.7 |
@@ -529,7 +529,7 @@ Purpose: build the matched reference set required by STARR v1.0 §7.3.4.5 and A1
 3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, 5-year mean NDVI, and tenure when a band exists (without it the run goes on and records `tenure_not_matched`; it is not recorded if tenure is declared uniform, or in a diagnostic run).
 4. Fits a logistic propensity model (IRLS, numpy/scipy only) on the continuous covariates of Table 11: elevation, slope, mean annual precipitation, `NDVI_mean_5yr`.
 5. Caliper on the logit PS: `0.2 × pooled SD` (Austin 2011) unless a fixed value is registered.
-6. Matches each Activity Area pixel to its k nearest donors on the logit PS inside exact strata (texture, ecoregion, tenure, woody class), with replacement, and checks elevation ±200 m and slope ±10° pair by pair.
+6. Matches each Activity Area pixel to its k nearest donors in Mahalanobis distance on the PS covariates, among those within the caliper, inside exact strata (texture, ecoregion, tenure, woody class), with replacement, and checks elevation ±200 m and slope ±10° pair by pair.
 7. Balance: SMD < 0.1 on every continuous covariate, Activity Area vs matching-weighted reference set.
 8. Pre-activity vegetation: TOST equivalence of the 5-year mean NDVI with the registered margin (cluster-robust SE). Woody-structure evidence must be added by the project (NDVI alone is not enough).
 9. Freezes the specification (`matching_specification.json` + SHA-256) and writes `matching_summary.json` with `matching_valid`.

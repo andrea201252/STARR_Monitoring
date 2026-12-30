@@ -18,8 +18,9 @@ What this step does
     Activity Area pixel on the z-scored continuous covariates of Table 11
     (§7.3.4.5, A1.3.2): elevation, slope, mean annual precipitation and
     NDVI_mean_5yr, the mean NDVI of the 5 years before the start date.
- 3. Matches each Activity Area pixel to its nearest donor(s) on the logit PS,
-    within the pre-declared caliper (footnote 3), inside exact strata of the
+ 3. Matches each Activity Area pixel to its nearest donor(s) in Mahalanobis
+    distance on the PS covariates, among those within the pre-declared caliper
+    on the logit PS (footnote 3; Rosenbaum & Rubin 1985), inside exact strata of the
     categorical covariates (soil texture class, tenure, ecoregion and, when
     available, woody-vegetation class) and within the Table 11 pair tolerances
     (elevation ±200 m, slope ±10°).
@@ -369,12 +370,27 @@ def resolve_caliper(lp, ld, spec):
 def _strata_key(df, cols):
     if not cols:
         return pd.Series(["all"] * len(df), index=df.index)
-    return df[cols].astype(str).agg("|".join, axis=1)
+    # One label per combination, not per row: millions of rows in a second.
+    codes, combos = pd.factorize(pd.MultiIndex.from_frame(df[cols])) if len(cols) > 1 else pd.factorize(df[cols[0]])
+    labels = np.array(["|".join(map(str, c)) if isinstance(c, tuple) else str(c) for c in combos], dtype=object)
+    return pd.Series(labels[codes], index=df.index)
 
 
-def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
-    """Nearest-neighbour matching on the logit PS within exact strata, caliper and
-    Table 11 pair tolerances. Returns (pairs_df, unmatched_df, strata_df)."""
+def _whitened(proj_df, donor_df, covs):
+    """Covariates scaled so that the Euclidean distance is the Mahalanobis distance (pooled
+    within-group covariance)."""
+    a, b = proj_df[covs].to_numpy(dtype=np.float64), donor_df[covs].to_numpy(dtype=np.float64)
+    ma, mb = a.mean(axis=0), b.mean(axis=0)
+    s = ((a - ma).T @ (a - ma) + (b - mb).T @ (b - mb)) / max(1, len(a) + len(b) - 2)
+    s += np.eye(len(covs)) * np.maximum(np.diag(s), 1e-12) * 1e-9
+    w = np.linalg.inv(np.linalg.cholesky(s)).T
+    return (a - mb) @ w, (b - mb) @ w
+
+
+def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec, covs=None):
+    """Propensity-score matching within exact strata, PS caliper and Table 11 pair tolerances.
+    The match is the nearest allowed donor in Mahalanobis distance on covs, or on the logit PS with the
+    algorithm 'propensity_score_nearest_neighbour'. Returns (pairs_df, unmatched_df, strata_df)."""
     m = spec["matching"]
     k = int(m["ratio_k"])
     M = max(k, int(m["candidate_window"]))
@@ -386,6 +402,14 @@ def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
     donor_key = _strata_key(donor_df, strata_cols).to_numpy()
     p_tol = {c: proj_df[c].to_numpy(dtype=np.float64) for c in tol_cols}
     d_tol = {c: donor_df[c].to_numpy(dtype=np.float64) for c in tol_cols}
+
+    algorithm = m.get("algorithm", "propensity_score_nearest_neighbour")
+    if algorithm not in ("mahalanobis_within_propensity_caliper", "propensity_score_nearest_neighbour"):
+        raise ValueError(f"matching.algorithm not known: {algorithm}")
+    by_covariates = algorithm == "mahalanobis_within_propensity_caliper"
+    if by_covariates:
+        from scipy.spatial import cKDTree
+        zp, zd = _whitened(proj_df, donor_df, covs)
 
     pair_p, pair_d, pair_dist, pair_order = [], [], [], []
     unmatched, strata_rows = [], []
@@ -400,13 +424,33 @@ def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
             strata_rows.append({"stratum": key, "activity_n": int(len(p_idx)), "donor_n": 0,
                                 "matched_activity_n": 0, "unmatched_activity_n": int(len(p_idx))})
             continue
-        order = np.argsort(ld[d_idx], kind="mergesort")
-        d_sorted = d_idx[order]
-        s_logit = ld[d_sorted]
-        nd = len(d_sorted)
+        nd = len(d_idx)
         n_ok = 0
+        if by_covariates:
+            tree = cKDTree(zd[d_idx])
+        else:
+            d_sorted = d_idx[np.argsort(ld[d_idx], kind="mergesort")]
+            s_logit = ld[d_sorted]
 
-        def _candidates(pi_rows):
+        def _allowed(gidx, pi_rows):
+            ok = np.abs(ld[gidx] - lp[pi_rows][:, None]) <= caliper
+            for c in tol_cols:
+                ok &= np.abs(d_tol[c][gidx] - p_tol[c][pi_rows][:, None]) <= float(tol[c])
+            return ok
+
+        def _candidates(pi_rows, window=M):
+            if by_covariates:
+                n_near = min(window, nd)
+                dist, near = tree.query(zp[pi_rows], k=n_near, workers=-1)
+                gidx = d_idx[near.reshape(len(pi_rows), n_near)]
+                dist = np.where(_allowed(gidx, pi_rows), dist.reshape(len(pi_rows), n_near), np.inf)
+                short = np.isfinite(dist).sum(axis=1) < min(k, nd)
+                if replacement and short.any() and n_near < min(20 * M, nd):   # few allowed: look further
+                    for part in np.array_split(np.flatnonzero(short), max(1, int(short.sum()) // 500)):
+                        g2, d2 = _candidates(pi_rows[part], 20 * M)
+                        best = np.argsort(d2, axis=1, kind="mergesort")[:, :n_near]
+                        gidx[part], dist[part] = np.take_along_axis(g2, best, 1), np.take_along_axis(d2, best, 1)
+                return gidx, dist
             t = lp[pi_rows]
             pos = np.searchsorted(s_logit, t)
             offs = np.arange(-M, M)
@@ -415,10 +459,7 @@ def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
             cand = np.clip(raw, 0, nd - 1)
             gidx = d_sorted[cand]
             dist = np.abs(s_logit[cand] - t[:, None])
-            ok = inrange & (dist <= caliper)
-            for c in tol_cols:
-                ok &= np.abs(d_tol[c][gidx] - p_tol[c][pi_rows][:, None]) <= float(tol[c])
-            dist = np.where(ok, dist, np.inf)
+            dist = np.where(inrange & _allowed(gidx, pi_rows), dist, np.inf)
             return gidx, dist
 
         if replacement:
@@ -448,6 +489,9 @@ def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
                 gidx, dist = _candidates(np.array([pi]))
                 gidx, dist = gidx[0], dist[0]
                 dist = np.where(used[gidx], np.inf, dist)
+                if by_covariates and np.isfinite(dist).sum() < k and nd > M:   # the nearest are taken
+                    gidx, dist = (v[0] for v in _candidates(np.array([pi]), 20 * M))
+                    dist = np.where(used[gidx], np.inf, dist)
                 sel = np.argsort(dist, kind="mergesort")[:k]
                 got = 0
                 for j, s_ in enumerate(sel):
@@ -467,7 +511,9 @@ def match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec):
         print(f"    Stratum {key:30s}: activity={len(p_idx):,} donor={nd:,} matched={n_ok:,}")
 
     pairs = pd.DataFrame({"proj_idx": pair_p, "donor_idx": pair_d,
-                          "ps_logit_distance": pair_dist, "match_knn_order": pair_order})
+                          "match_distance": pair_dist, "match_knn_order": pair_order})
+    pairs["ps_logit_distance"] = (np.abs(lp[pairs["proj_idx"].to_numpy(np.int64)] - ld[pairs["donor_idx"].to_numpy(np.int64)])
+                                  if len(pairs) else 0.0)
     if not pairs.empty:
         k_i = pairs.groupby("proj_idx")["donor_idx"].transform("size")
         pairs["match_weight"] = 1.0 / k_i.astype(float)
@@ -491,7 +537,7 @@ def build_matched_records(pairs, proj_df, donor_df, lp, ld, covs, run_id, strata
     out["ps_logit_activity"] = lp[pairs["proj_idx"].to_numpy()]
     out["ps_logit_reference"] = ld[pairs["donor_idx"].to_numpy()]
     out["ps_logit_distance"] = pairs["ps_logit_distance"].to_numpy()
-    out["match_distance"] = out["ps_logit_distance"]          # legacy name
+    out["match_distance"] = pairs["match_distance"].to_numpy()     # Mahalanobis, or logit PS with the other algorithm
     out["proj_texture"] = p["texture_class"].astype(str).to_numpy()
     out["ref_texture"] = d["texture_class"].astype(str).to_numpy()
     out["texture_exact"] = out["proj_texture"] == out["ref_texture"]
@@ -841,8 +887,8 @@ def run_matching_step(base_dirs=None, output_dir=None,
     caliper, caliper_rule = resolve_caliper(lp, ld, spec)
     print(f"    converged={ps_info['converged']} iter={ps_info['iterations']} | caliper={caliper:.6f} ({caliper_rule})")
 
-    print("\n[3] Nearest-neighbour matching on logit PS")
-    pairs, unmatched_df, strata_df = match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec)
+    print(f"\n[3] Matching: {m['algorithm']}")
+    pairs, unmatched_df, strata_df = match_on_ps(proj_df, donor_df, lp, ld, caliper, strata_cols, spec, covs)
     if pairs.empty:
         raise RuntimeError("No activity unit matched within the caliper and Table 11 tolerances. "
                            "This is a failed match under the pre-registered specification.")
@@ -910,7 +956,7 @@ def run_matching_step(base_dirs=None, output_dir=None,
         "run_id": run_id,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "methodology": prereg.METHODOLOGY_REF,
-        "matching_method": "Propensity-score nearest-neighbour matching on logit PS (logistic regression, IRLS)",
+        "matching_method": f"Propensity-score matching (logistic regression, IRLS), {m['algorithm']}: {m['reference']}",
         "specification_file": str(spec_file),
         "specification_sha256": spec_sha,
         "specification_registered_check": reg_check,

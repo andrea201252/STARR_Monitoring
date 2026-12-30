@@ -422,6 +422,12 @@ class STARRBaselineTool(object):
             arcpy.AddMessage("  Matching covariates (Table 11):")
             for line in s02.prereg.describe_table11(proj.columns, veg_years):
                 arcpy.AddMessage(f"    {line}")
+            if "landcover_fine" in proj.columns and "woody_class" in proj.columns:
+                source, problem = s02.prereg.land_cover_of_strata(proj["landcover_fine"], proj["woody_class"])
+                if source:
+                    arcpy.AddMessage(f"  Land cover of the woody strata: {source}")
+                if problem:
+                    arcpy.AddWarning("  " + problem)
 
             pixel_ha = gio.raster_pixel_area_ha_gdal(project_raster)
             if pa_layers:
@@ -436,6 +442,12 @@ class STARRBaselineTool(object):
 
             in_pa = gio.pixels_at(donor, donor_meta, pa_x, pa_y)      # every Activity Area pixel, also the excluded ones
             arcpy.AddMessage(f"  Activity Area pixels removed from the donor pool: {int(in_pa.sum()):,}")
+            n_absent = len(pa_x) - int(in_pa.sum())
+            if n_absent > 0:
+                arcpy.AddWarning(
+                    f"  {n_absent:,} Activity Area pixels ({n_absent * pixel_ha:,.0f} ha) are not in the donor raster: they "
+                    "are forest at T0 or outside the host region. Check their eligibility and put the land that is not "
+                    "eligible in 'Activity Area exclusions'.")
             donor = gio.keep_rows(donor, ~in_pa)
             if donor_layers:
                 donor = _exclude(arcpy, gio, excl, donor, donor_meta, donor_layers, donor_raster, pixel_ha,
@@ -1075,6 +1087,8 @@ def _catalog_path(arcpy, layer):
 
 def _dissolve_layers(arcpy, layers, raster, wkt, out_shp, group):
     """One dissolved polygon shapefile, in the CRS of the raster, from one or more layers."""
+    import time
+    start = time.time()
     sr = arcpy.Describe(raster).spatialReference
     if sr is None or sr.name in ("", "Unknown"):
         sr = arcpy.SpatialReference()
@@ -1097,7 +1111,15 @@ def _dissolve_layers(arcpy, layers, raster, wkt, out_shp, group):
             merged = "memory/starr_excl_merged"
             arcpy.management.Merge(parts, merged)
             parts.append(merged)
-        arcpy.management.Dissolve(merged, out_shp, multi_part="MULTI_PART")
+        read_min = (time.time() - start) / 60
+        if int(str(arcpy.management.GetCount(merged)[0])) == 1:       # already dissolved
+            arcpy.management.CopyFeatures(merged, out_shp)
+        else:
+            arcpy.management.Dissolve(merged, out_shp, multi_part="MULTI_PART")
+    total = (time.time() - start) / 60
+    if total > 1:
+        arcpy.AddMessage(f"  {group}: layers read and repaired in {read_min:.1f} min, dissolved in {total - read_min:.1f} min. "
+                         f"Next time load {os.path.basename(out_shp)} from the folder 01_extract: it is much faster.")
     for f in parts:
         arcpy.management.Delete(f)
 

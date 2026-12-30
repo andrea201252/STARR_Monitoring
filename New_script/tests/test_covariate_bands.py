@@ -223,3 +223,47 @@ def test_a_mosaic_without_band_names_takes_them_from_the_original_tiles(tmp_path
     write(tile(0, 0), 0, 0, np.clip(data, 0, 255).astype("uint8"), None, gdal.GDT_Byte, None)
     with pytest.raises(RuntimeError, match="NDVI_2017.*32-bit float"):
         gio.read_pixels(tmp_path / tile(0, 0))
+
+
+def test_matching_within_the_caliper_balances_what_the_score_alone_does_not():
+    """One score for the whole region + exact strata: same score, different elevation and rainfall."""
+    import copy
+    import pandas as pd
+    s02 = load(V5 / "02_STARR_matching_data_weights.py", "s02d")
+    rng = np.random.default_rng(5)
+
+    def table(n, centre, spread):
+        z = centre + spread * rng.standard_normal((n, 4))
+        z[:, 1] += 0.8 * z[:, 0]
+        d = pd.DataFrame({"elevation": 500 + 60 * z[:, 0], "slope_deg": 6 + z[:, 2], "precip_mm_yr": 1500 + 80 * z[:, 1],
+                          "NDVI_mean_5yr": 0.5 + 0.05 * z[:, 3]})
+        d["texture_class"] = np.where(z[:, 0] + rng.standard_normal(n) > 0, "sand", "clay")
+        d["woody_class"] = np.where(z[:, 3] + z[:, 1] > 0, 41.0, 51.0)
+        return d
+
+    pa, donor = table(1500, np.array([0.6, -0.5, 0.2, 0.6]), 0.45), table(60_000, np.zeros(4), 1.0)
+    covs = ["elevation", "slope_deg", "precip_mm_yr", "NDVI_mean_5yr"]
+    spec = copy.deepcopy(s02.resolve_spec())
+    lp, ld, _, _ = s02.fit_propensity(pa, donor, covs, spec)
+    caliper, _ = s02.resolve_caliper(lp, ld, spec)
+    smd = {}
+    for algorithm in ("propensity_score_nearest_neighbour", "mahalanobis_within_propensity_caliper"):
+        for replacement in (True, False):
+            spec["matching"].update(algorithm=algorithm, replacement=replacement)
+            pairs, unmatched, _ = s02.match_on_ps(pa, donor, lp, ld, caliper, ["texture_class", "woody_class"], spec, covs)
+            i, j = pairs["proj_idx"], pairs["donor_idx"]
+            assert (np.abs(lp[i] - ld[j]) <= caliper).all() and len(pairs) + len(unmatched) == len(pa)
+            assert (pa["texture_class"].to_numpy()[i] == donor["texture_class"].to_numpy()[j]).all()
+            assert replacement or j.is_unique
+            smd[algorithm, replacement] = s02.compute_balance(pa, donor, pairs, covs, 0.1)["SMD"].max()
+    assert smd["propensity_score_nearest_neighbour", True] > 0.1
+    assert smd["mahalanobis_within_propensity_caliper", True] < 0.05
+    assert smd["mahalanobis_within_propensity_caliper", False] < 0.1
+
+
+def test_the_map_behind_the_strata_is_named():
+    import starr_preregistration as prereg
+    assert prereg.land_cover_of_strata([0, 3, 0], [51, 41, 52]) == ("map of the project (codes 0, 3)", None)
+    source, problem = prereg.land_cover_of_strata([10, 20, 30, 30], [21, 41, 51, 51])
+    assert source.startswith("ESA WorldCover") and "25 %" in problem
+    assert prereg.land_cover_of_strata([51, 120, 130], [21, 41, 51])[0].startswith("GLC_FCS30D")
