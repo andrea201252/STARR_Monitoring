@@ -17,9 +17,11 @@ Track 1 unsuitable; it does not permit selecting a more favourable result.
 
 What this step does (all choices come from the pre-registered specification)
 ----------------------------------------------------------------------------
- 1. Pre-activity series: <variable_prefix>YYYY columns for the years before the
-    start date (default NDVI_; switch to annual woody-biomass bands, e.g. AGB_,
-    when available — NDVI is then reported as a proxy).
+ 1. Pre-activity series: <variable_prefix>YYYY columns before the start date.
+    Default (spec-2, decided 2026-12-28): NDVI2_YYYY = 2-year NDVI composites over
+    the 10 years before the start (YYYY = last year of the pair). The first half of
+    that window is not used by the Step 02 matching, so the test is not circular.
+    Switch to woody-biomass bands (e.g. AGB_) when available.
  2. Unit-level OLS slope over the window for every Activity Area pixel and every
     matched reference pixel (units with fewer than min_valid_obs_per_unit valid
     years are excluded and counted). Collapsing each series to one slope removes
@@ -32,6 +34,12 @@ What this step does (all choices come from the pre-registered specification)
  4. Placebo test: pseudo start date in the middle of the window; difference-in-
     differences of the (post − pre) change, two-sided test + TOST.
  5. Effect size: standardised slope difference (Cohen's d with weighted SDs).
+ 5b. Event study (diagnostic): for every period, the Activity − Reference difference
+    relative to the last pre-start period, cluster-robust SE, TOST with the placebo
+    margin. All leads near zero = parallel paths, not only parallel average slopes.
+ 5c. Spatial correlogram of the unit slopes (diagnostic): the distance at which the
+    correlation falls below 0.1, compared with the cluster block size.
+ 5d. The slope test repeated within each woody stratum (diagnostic only).
  6. NO pair trimming. The twin_tested_pixels output is the full matched set,
     flagged with the test result; Step 04 refuses to lock when the test fails.
 """
@@ -172,6 +180,70 @@ def mean_series(Y, w=None):
     return np.array(out)
 
 
+def _local_xy_m(lon, lat, lat0):
+    R = 6371008.8
+    x = np.radians(np.asarray(lon, dtype=np.float64)) * R * np.cos(np.radians(lat0))
+    y = np.radians(np.asarray(lat, dtype=np.float64)) * R
+    return x, y
+
+
+def slope_correlogram(lon, lat, values, max_km=10.0, n_pairs=200_000, seed=42, n_bins=20):
+    """Empirical correlation of unit values (slopes) by distance class, from random pairs.
+    Returns bins and the first distance where the correlation drops below 0.1."""
+    v = np.asarray(values, dtype=np.float64)
+    ok = np.isfinite(v) & np.isfinite(lon) & np.isfinite(lat)
+    lon, lat, v = np.asarray(lon)[ok], np.asarray(lat)[ok], v[ok]
+    n = len(v)
+    if n < 50:
+        return {"status": "too_few_units", "n_units": int(n)}
+    x, y = _local_xy_m(lon, lat, float(np.mean(lat)))
+    rng = np.random.default_rng(seed)
+    z = (v - v.mean()) / (v.std() if v.std() > 0 else 1.0)
+    edges = np.linspace(0, max_km * 1000.0, n_bins + 1)
+    # random pairs plus close pairs (neighbours in a sorted order) so short lags are populated
+    i = rng.integers(0, n, n_pairs)
+    j = rng.integers(0, n, n_pairs)
+    order = np.lexsort((y, x))
+    k = rng.integers(0, max(1, n - 50), n_pairs // 2)
+    i = np.concatenate([i, order[k]])
+    j = np.concatenate([j, order[np.minimum(k + rng.integers(1, 50, len(k)), n - 1)]])
+    keep = i != j
+    i, j = i[keep], j[keep]
+    d = np.hypot(x[i] - x[j], y[i] - y[j])
+    b = np.digitize(d, edges) - 1
+    rows, rng_m = [], None
+    for q in range(n_bins):
+        m = b == q
+        if m.sum() < 30:
+            rows.append({"lag_from_m": float(edges[q]), "lag_to_m": float(edges[q + 1]),
+                         "n_pairs": int(m.sum()), "correlation": None})
+            continue
+        r = float(np.mean(z[i[m]] * z[j[m]]))
+        rows.append({"lag_from_m": float(edges[q]), "lag_to_m": float(edges[q + 1]),
+                     "n_pairs": int(m.sum()), "correlation": r})
+        if rng_m is None and r < 0.1:
+            rng_m = float(edges[q])
+    return {"status": "computed", "n_units": int(n), "bins": rows,
+            "decorrelation_distance_m": rng_m,
+            "note": "first lag class whose correlation is below 0.1 (None = not reached within max_km)"}
+
+
+def event_study(YA, YR, wR, vA, vR, bA, bR, years, margin, alpha):
+    """Activity − Reference difference of (y_t − y_ref) for each period t, ref = last period."""
+    out = []
+    ref = len(years) - 1
+    for t in range(len(years) - 1):
+        cA = np.where(vA, YA[:, t] - YA[:, ref], np.nan)
+        cR = np.where(vR, YR[:, t] - YR[:, ref], np.nan)
+        d = prereg.two_group_difference(cA, cR, wR, bA, bR)
+        tt = prereg.tost(d["diff"] if d["diff"] is not None else np.nan,
+                         d["se"] if d["se"] is not None else np.nan, margin, d["df"], alpha)
+        out.append({"year": int(years[t]), "reference_year": int(years[ref]), **d, "tost": tt,
+                    "equivalent": bool(tt["equivalent"])})
+    return {"reference_year": int(years[ref]), "margin": float(margin), "periods": out,
+            "all_equivalent": bool(out) and all(o["equivalent"] for o in out)}
+
+
 def run_pretrend_tests(act_df, ref_units, cols, years, spec):
     """act_df: Activity Area pixels (lon, lat, cols).
     ref_units: unique reference pixels (ref_lon, ref_lat, cols, weight)."""
@@ -236,6 +308,46 @@ def run_pretrend_tests(act_df, ref_units, cols, years, spec):
         placebo.update({"passed": False, "status": "window_too_short"})
     res["placebo"] = placebo
 
+    # Event study (diagnostic, all leads vs the last pre-start period)
+    if cfg.get("event_study", True) and len(years) >= 2:
+        res["event_study"] = event_study(YA, YR, wR, vA, vR, bA, bR, years,
+                                         float(cfg["placebo_margin"]), alpha)
+
+    # Spatial correlogram of the unit slopes vs the cluster block
+    lon_all = np.concatenate([act_df["lon"].to_numpy(dtype=float), ref_units["ref_lon"].to_numpy(dtype=float)])
+    lat_all = np.concatenate([act_df["lat"].to_numpy(dtype=float), ref_units["ref_lat"].to_numpy(dtype=float)])
+    slopes_all = np.concatenate([np.where(vA, sA, np.nan), np.where(vR, sR, np.nan)])
+    cg = slope_correlogram(lon_all, lat_all, slopes_all, float(cfg.get("correlogram_max_km", 10.0)),
+                           int(cfg.get("correlogram_pairs", 200_000)), int(spec.get("random_seed", 42)))
+    if cg.get("status") == "computed":
+        dd = cg.get("decorrelation_distance_m")
+        cg["cluster_block_m"] = blk
+        cg["block_at_least_decorrelation_distance"] = (dd is not None and blk >= dd)
+        cg["advice"] = ("Block size covers the spatial correlation of the slopes."
+                        if cg["block_at_least_decorrelation_distance"] else
+                        "Slopes are still correlated beyond the block size: SEs are too small. "
+                        "Pre-register a larger block (at least the decorrelation distance) before "
+                        "examining outcomes.")
+    res["slope_correlogram"] = cg
+
+    # Slope test within each stratum (diagnostic only)
+    sc = cfg.get("stratify_report_by")
+    if sc and sc in act_df.columns and sc in ref_units.columns:
+        rows = []
+        for k in sorted(set(act_df[sc].dropna().unique()) & set(ref_units[sc].dropna().unique())):
+            mA = (act_df[sc] == k).to_numpy()
+            mR = (ref_units[sc] == k).to_numpy()
+            dk = prereg.two_group_difference(np.where(vA & mA, sA, np.nan), np.where(vR & mR, sR, np.nan),
+                                             wR, bA, bR)
+            tk = prereg.tost(dk["diff"] if dk["diff"] is not None else np.nan,
+                             dk["se"] if dk["se"] is not None else np.nan,
+                             float(cfg["slope_margin_per_year"]), dk["df"], alpha)
+            rows.append({"stratum": float(k), "activity_units": int((vA & mA).sum()),
+                         "reference_units": int((vR & mR).sum()), **dk, "tost": tk,
+                         "equivalent": bool(tk["equivalent"])})
+        res["by_stratum"] = {"column": sc, "strata": rows,
+                             "note": "diagnostic only; the pre-registered decision uses the primary test"}
+
     # Serial correlation diagnostic on the mean-difference series
     mA = mean_series(YA[vA])
     mR = mean_series(YR[vR], wR[vR])
@@ -251,7 +363,9 @@ def run_pretrend_tests(act_df, ref_units, cols, years, spec):
 
     # Minimum-observation rules
     min_units = int(cfg["min_units_per_group"])
-    obs_ok = (len(years) >= int(cfg["min_years"]) and int(vA.sum()) >= min_units
+    covered = (max(years) - min(years) + int(cfg.get("period_years", 1))) if len(years) else 0
+    res["years_covered"] = int(covered)
+    obs_ok = (covered >= int(cfg["min_years"]) and int(vA.sum()) >= min_units
               and int(vR.sum()) >= min_units
               and d["clusters_activity"] >= 2 and d["clusters_reference"] >= 2)
     res["minimum_observations_met"] = bool(obs_ok)
@@ -383,14 +497,22 @@ def run_twin_test(base_dirs=None, output_dir=None, matched_df=None,
 
     if verbose:
         print(f"\n{'=' * 60}")
-        print(f"STEP 03 — Pre-trend test | variable={prefix}* | years={years} | "
-              f"primary={cfg['primary_test']}")
+        print(f"STEP 03 — Pre-trend test | variable={prefix}* | periods ending {years} | "
+              f"{cfg.get('period_years', 1)} yr each | primary={cfg['primary_test']}")
         print(f"Output: {out_dir}\n{'=' * 60}")
 
-    if len(years) < int(cfg["min_years"]):
+    period = int(cfg.get("period_years", 1))
+    covered = (max(years) - min(years) + period) if years else 0
+    if not years:
         raise RuntimeError(
-            f"STEP 03 blocked: {len(years)} pre-activity years of '{prefix}*' available, "
-            f"STARR §7.3.4.9 requires at least {cfg['min_years']} years before the start date.")
+            f"STEP 03 blocked: no '{prefix}YYYY' column before the start date. Re-export the "
+            "covariates with Covariate_Extraction.js v11 (annual NDVI_ bands, 5 pre-start years), or "
+            "pre-register a different series (spec pre_trend.variable_prefix / period_years / "
+            "min_years) BEFORE examining outcomes.")
+    if covered < int(cfg["min_years"]) or covered < 5:
+        raise RuntimeError(
+            f"STEP 03 blocked: the '{prefix}*' series covers {covered} pre-activity years; the "
+            f"pre-registered window is {cfg['min_years']} years (STARR §7.3.4.9: at least 5).")
 
     print("[1] Activity Area and weighted reference units")
     act = proj_df.dropna(subset=["lon", "lat"]).reset_index(drop=True)
@@ -403,7 +525,8 @@ def run_twin_test(base_dirs=None, output_dir=None, matched_df=None,
     if key is None:
         mdf["_ref_key"] = mdf["ref_lon"].round(7).astype(str) + "_" + mdf["ref_lat"].round(7).astype(str)
         key = "_ref_key"
-    agg = {c: "first" for c in cols + ["ref_lon", "ref_lat"]}
+    sc = cfg.get("stratify_report_by")
+    agg = {c: "first" for c in cols + ["ref_lon", "ref_lat"] + ([sc] if sc and sc in mdf.columns else [])}
     agg["match_weight"] = "sum"
     ref_units = mdf.groupby(key, sort=False).agg(agg).rename(columns={"match_weight": "weight"}).reset_index()
     print(f"    Activity units: {len(act):,} | reference units: {len(ref_units):,}")
@@ -418,6 +541,16 @@ def run_twin_test(base_dirs=None, output_dir=None, matched_df=None,
           f"{'PASS' if se['passed'] else 'FAIL'}")
     print(f"    Placebo DiD = {pl.get('diff')} | p_TOST={(pl.get('tost') or {}).get('p_tost')} → "
           f"{'PASS' if pl.get('passed') else 'FAIL'}  ({time.time() - t_start:.1f}s)")
+    if tests.get("event_study"):
+        es = tests["event_study"]
+        print(f"    Event study (vs {es['reference_year']}): "
+              + ", ".join(f"{o['year']}: {o['diff']:+.4f}" if o['diff'] is not None else f"{o['year']}: n/a"
+                          for o in es["periods"])
+              + f" → {'all within' if es['all_equivalent'] else 'NOT all within'} ±{es['margin']}")
+    cg = tests.get("slope_correlogram", {})
+    if cg.get("status") == "computed":
+        print(f"    Slope correlogram: decorrelation ≈ {cg.get('decorrelation_distance_m')} m | "
+              f"block {cg.get('cluster_block_m')} m → {cg.get('advice')}")
     passed = bool(tests["passed"]) and bool(match_summary.get("matching_valid", True))
 
     print("[3] Outputs (no pair trimming)")

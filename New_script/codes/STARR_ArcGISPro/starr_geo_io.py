@@ -127,7 +127,8 @@ def build_pixels_dataframe(band_stack, band_names, geotransform,
     Flatten a (n_bands, H, W) array into the one-row-per-valid-pixel DataFrame
     that Steps 02/03/04/05 expect. Mirrors Step 01 `_process_block` exactly.
 
-    A pixel is VALID when every band is finite (nodata must already be np.nan).
+    A pixel is VALID when every REQUIRED band is finite (nodata must already be
+    np.nan). NDVI series bands (NDVI_YYYY, NDVI2_YYYY) may be NaN (v11).
 
     project_xy_to_lonlat : callable(x_arr, y_arr) -> (lon_arr, lat_arr)
         Projects raster-CRS coordinates to WGS84 lon/lat (identity if the raster
@@ -142,7 +143,8 @@ def build_pixels_dataframe(band_stack, band_names, geotransform,
     if len(band_names) != n_b:
         raise ValueError(f"band_names ({len(band_names)}) != n_bands ({n_b})")
 
-    valid_2d = np.isfinite(band_stack).all(axis=0)
+    req = np.array([not NDVI_SERIES_PATTERN.match(str(b)) for b in band_names], dtype=bool)
+    valid_2d = np.isfinite(band_stack[req]).all(axis=0)
     if not valid_2d.any():
         return pd.DataFrame()
 
@@ -188,6 +190,9 @@ def world_to_pixel(geotransform, x, y):
     return col, row
 
 
+NDVI_SERIES_PATTERN = __import__("re").compile(r"^NDVI\d?_\d{4}$")
+
+
 def detect_continuous_covariates(band_names):
     """EXACT copy of Colab Step 01 detect_continuous_covariates: continuous
     covariates = all bands except the flag/categorical/bookkeeping ones
@@ -197,8 +202,11 @@ def detect_continuous_covariates(band_names):
     skip = {"is_project", "is_donor", "ndvi_valid_years", "pixel_area_ha",
             "lon", "lat", "precip_bin", "precip_bin_100mm", "precip_bin_250mm",
             # categorical bands: matched exactly in Step 02, never averaged
-            "WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class"}
-    skip_pat = re.compile(r"^(NDVI_\d{4}|band_\d+)$")
+            "WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class",
+            # v11: the pre-trend slope is tested in Step 03, so it is not matched on;
+            # the stratum's audit bands are not covariates (CHM only stratifies).
+            "NDVI_slope_5yr", "landcover_fine", "chm_mean_m"}
+    skip_pat = re.compile(r"^(NDVI\d?_\d{4}|band_\d+)$")
     return [b for b in band_names
             if b not in skip and not skip_pat.match(b)]
 

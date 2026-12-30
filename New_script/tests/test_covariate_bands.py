@@ -20,8 +20,10 @@ sys.path.insert(0, str(V5))
 NODATA = -9999.0
 N = 90
 CATEGORICAL = ["WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class"]
-CONTINUOUS = ["NDVI_t0", "NDVI_slope_5yr", "elevation", "slope_deg", "precip_mm_yr",
+CONTINUOUS = ["NDVI_t0", "elevation", "slope_deg", "precip_mm_yr",
               "dist_roads_km", "canopy_height_m"]
+# v11: exported for audit, never a propensity-score covariate
+AUDIT_ONLY = ["NDVI_slope_5yr"]
 
 
 def load(path, name):
@@ -79,9 +81,11 @@ def run(tmp_path_factory):
     return proj, donor, meta, matched, json.loads((out2 / "matching_summary.json").read_text())
 
 
-def test_nodata_pixels_are_dropped(run):
+def test_nodata_pixels_are_dropped_but_a_missing_ndvi_year_is_kept(run):
     _, donor, *_ = run
-    assert len(donor) == N * (N - 3) - 10
+    # v11: a pixel is dropped only for a required band; a cloudy NDVI year becomes NaN
+    assert len(donor) == N * (N - 3)
+    assert int(donor["NDVI_2021"].isna().sum()) == 10
     assert (donor[CATEGORICAL + CONTINUOUS] != NODATA).all().all()
 
 
@@ -89,7 +93,7 @@ def test_categorical_bands_stay_out_of_the_propensity_score(run):
     _, _, meta, _, summary = run
     assert meta["t0_year"] == 2025
     assert sorted(meta["continuous_covariates"]) == sorted(CONTINUOUS)
-    assert not set(summary["ps_covariates"]) & set(CATEGORICAL)
+    assert not set(summary["ps_covariates"]) & set(CATEGORICAL + AUDIT_ONLY)
 
 
 def test_categorical_bands_are_matched_exactly(run):
