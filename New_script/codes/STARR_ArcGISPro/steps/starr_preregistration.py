@@ -58,6 +58,9 @@ DEFAULT_SPEC = {
         "unit": "pixel",
         "resolution_m": 30.0,
         "stable_id_columns": ["pixel_id", "grid_row", "grid_col"],
+        # 1 = every pixel of the Activity Area is a unit; n = one pixel every n rows and n columns.
+        # Neighbouring pixels repeat the same information: a wider grid costs little precision.
+        "activity_grid_step": 1,
     },
     "donor_pool": {
         # §7.3.4.4 / A1.2.2. Enforced upstream (GEE export + Step 01 filters);

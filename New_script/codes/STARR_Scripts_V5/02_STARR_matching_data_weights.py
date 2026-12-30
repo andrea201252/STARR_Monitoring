@@ -789,6 +789,8 @@ def run_matching_step(base_dirs=None, output_dir=None,
     extent = meta.get("donor_extent_km")                 # A1.2.2: a distance limit is part of the specification
     if extent not in (None, "", "full", "FULL"):
         spec["donor_pool"]["additional_distance_screen_km"] = float(extent)
+    if meta.get("activity_grid_step"):                   # A1.1.2: the analysis unit is part of the specification
+        spec["analysis_unit"]["activity_grid_step"] = int(meta["activity_grid_step"])
     reg_check = prereg.verify_registered(spec, REGISTERED_SPEC_PATH)
     m = spec["matching"]
     bal = spec["balance"]

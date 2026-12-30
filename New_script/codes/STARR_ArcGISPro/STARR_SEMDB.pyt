@@ -285,6 +285,8 @@ class STARRBaselineTool(object):
             ["full", "5", "10", "20", "30", "40", "50", "60"])
         add("run_step_05", "Run Step 05 (baseline)", "GPBoolean", True, True)
         add("diagnostic_run", "Test run (NON-COMPLIANT outputs)", "GPBoolean", False, True)
+        add("activity_grid_step", "Activity Area: use one pixel every n rows and columns (1 = all)", "GPLong", 1, True,
+            category=CAT_MATCH)
         add("k_neighbours", "Reference pixels per Activity Area pixel (k)", "GPLong", 1, True, category=CAT_MATCH)
         add("knn_query_candidates", "Candidates checked per pixel", "GPLong", 150, True, category=CAT_MATCH)
         add("n_donor_sample", "Maximum donor pixels (0 = all)", "GPLong", 800000, True, category=CAT_MATCH)
@@ -489,7 +491,16 @@ class STARRBaselineTool(object):
                 clock("eligible land")
 
             # The matching uses at most 'Maximum donor pixels': only those get coordinates and ids.
-            proj_df = gio.complete_pixels(proj, meta, "project")
+            step = max(1, int(val("activity_grid_step") or 1))
+            meta["activity_grid_step"] = step
+            proj_all = gio.complete_pixels(proj, meta, "project")
+            on_grid = (proj_all["grid_row"] % step == 0) & (proj_all["grid_col"] % step == 0)
+            proj_df = proj_all[on_grid].reset_index(drop=True)
+            if step > 1:
+                arcpy.AddMessage(f"  Analysis units: one pixel every {step} rows and columns, {len(proj_df):,} of {len(proj_all):,} "
+                                 "Activity Area pixels. Balance is checked again on all of them at the end.")
+            if len(proj_df) < 1000:
+                arcpy.AddWarning(f"  Only {len(proj_df):,} analysis units: use a smaller step.")
             rows = s02.select_donor_rows(donor, proj_df.columns, meta)
             donor_df = gio.complete_pixels(donor.iloc[rows], donor_meta, "donor")
             arcpy.AddMessage(f"  Donor pixels in the pool: {len(donor):,}; used by the matching: {len(donor_df):,}")
@@ -531,7 +542,7 @@ class STARRBaselineTool(object):
                                          srb.donor_columns(donor.columns, meta["continuous_covariates"]))
             del donor, donor_df
             boundary_info = _write_reference_boundary(
-                arcpy, gio, srb, twin_pixels, donor_cells, proj_df, d04, meta, project_name, run_id_full,
+                arcpy, gio, srb, twin_pixels, donor_cells, proj_all, d04, meta, project_name, run_id_full,
                 bandwidth_m=val("ra_bandwidth_m"), core_weight_pct=val("ra_core_weight_pct"))
             manifest = _build_reference_manifest(twin_pixels, meta, project_name, run_id_full,
                                                  matching_summary=_ms, twin_report=twin_report, d04=d04,
@@ -546,7 +557,7 @@ class STARRBaselineTool(object):
 
             arcpy.AddMessage("\n[CHECK] Independent check: rasters, shapefiles and pairs read again")
             try:
-                done = chk.check_run(twin_pixels, proj_df, meta, donor_meta, project_raster, donor_raster, d01, veg_years)
+                done = chk.check_run(twin_pixels, proj_all, meta, donor_meta, project_raster, donor_raster, d01, veg_years)
             except Exception as e:                       # the run is complete: say that it was not checked
                 done = [("FAIL", f"check not completed: {type(e).__name__}: {e}")]
             _say_checks(arcpy, done)

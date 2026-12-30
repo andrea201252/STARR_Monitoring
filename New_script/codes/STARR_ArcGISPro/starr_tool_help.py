@@ -41,6 +41,10 @@ PARAM_HELP = {
                        "smaller value is faster, but it may leave too few comparable pixels, and STARR (A1.2.2) asks to "
                        "justify a distance limit in the PDD. Keep 'full' for the final run.",
     # ── matching ──
+    "activity_grid_step": "How many Activity Area pixels are analysis units. 1 = all. 3 = one pixel every 3 rows and 3 "
+                          "columns (one in nine): neighbouring pixels repeat the same information, so the result changes "
+                          "little and the biomass of far fewer pixels must be estimated. It is part of the "
+                          "registered specification: choose it before seeing the results.",
     "k_neighbours": "How many reference pixels are matched to each Activity Area pixel. 1 = the most similar one. It is "
                     "part of the registered specification: do not change it after seeing the results.",
     "knn_query_candidates": "How many candidates, the closest in propensity score, are checked for each pixel. Raise it "
