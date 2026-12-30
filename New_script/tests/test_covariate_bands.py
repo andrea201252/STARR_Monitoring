@@ -19,7 +19,7 @@ sys.path.insert(0, str(V5))
 
 NODATA = -9999.0
 N = 90
-CATEGORICAL = ["WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class"]
+CATEGORICAL = ["TEXTURE_USDA", "tenure", "ecoregion", "woody_class"]
 # Table 11, and nothing else, enters the propensity score
 CONTINUOUS = ["elevation", "slope_deg", "precip_mm_yr", "NDVI_mean_5yr"]
 AUDIT_ONLY = ["NDVI_t0", "NDVI_slope_5yr", "dist_roads_km", "canopy_height_m"]
@@ -46,8 +46,6 @@ def bands(seed):
         "elevation": field(300, 20), "slope_deg": np.abs(field(4, 1)),
         "precip_mm_yr": field(1000, 20), "dist_roads_km": np.abs(field(5, 1)),
         "canopy_height_m": np.abs(field(4, 1)),
-        # one soil group with two texture classes: the soil group alone cannot tell them apart
-        "WRB2_CODE": np.full((N, N), 1.0),
         "TEXTURE_USDA": np.where(field(0, 1) > 0, 11.0, 5.0),
         "tenure": np.where(field(0, 1) > 0, 1.0, 3.0),
         "ecoregion": np.full((N, N), 64.0),
@@ -124,11 +122,21 @@ def test_categorical_bands_are_matched_exactly(run):
     assert summary["texture_source"].startswith("HWSD2 TEXTURE_USDA")
 
 
-def test_rasters_without_texture_band_still_work():
+def test_soil_texture_is_required_and_the_soil_group_is_not():
     import pandas as pd
+    import starr_preregistration as prereg
     s02 = load(V5 / "02_STARR_matching_data_weights.py", "s02b")
-    df = s02.assign_texture(pd.DataFrame({"WRB2_CODE": [1.0, 11.0, 34.0]}))
-    assert list(df["texture_class"]) == ["sandy_loam", "clay"]
+    df = s02.assign_texture(pd.DataFrame({"TEXTURE_USDA": [11.0, 5.0, 0.0, np.nan]}))
+    assert list(df["texture_class"]) == ["sandy_loam", "clay_loam"]
+    good = ["TEXTURE_USDA", "elevation", "slope_deg", "precip_mm_yr"] + [f"NDVI_{y}" for y in range(2013, 2018)]
+    prereg.check_bands({"PA": good, "Donor": good}, 2018)
+    with pytest.raises(RuntimeError, match="PA: missing soil texture") as e:
+        prereg.check_bands({"PA": good[1:] + ["WRB2_CODE"], "Donor": good}, 2018)
+    assert "Donor: missing" not in str(e.value)
+    with pytest.raises(RuntimeError, match="names were lost"):
+        prereg.check_bands({"PA": good, "Donor": [f"band{i}" for i in range(1, 10)]}, 2018)
+    with pytest.raises(RuntimeError, match="NDVI_2012"):
+        prereg.check_bands({"PA": good, "Donor": good}, 2017)
 
 
 def test_arcgis_copy_detects_the_same_covariates():
@@ -151,7 +159,7 @@ def test_donor_rows_chosen_in_advance_are_those_of_step_02():
         "elevation": rng.normal(500, 50, n), "slope_deg": rng.random(n), "precip_mm_yr": rng.normal(1500, 9, n),
         "NDVI_2017": rng.choice([0.4, 0.5, 1.7, np.nan], n), "NDVI_mean_5yr": rng.choice([0.4, 0.5, np.nan], n)})
     df["row"] = np.arange(n)
-    old = s02.assign_texture(df, True)
+    old = s02.assign_texture(df)
     old = old.dropna(subset=["elevation", "slope_deg", "precip_mm_yr", "NDVI_mean_5yr"]).reset_index(drop=True)
     old = s02.stratified_donor_cap(s02.drop_invalid_covariate_rows(old, "DONOR"), 500)
     assert 495 <= len(old) <= 500                # rounding by stratum

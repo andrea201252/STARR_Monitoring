@@ -388,7 +388,11 @@ class STARRBaselineTool(object):
             _fallback_wkt = next((w for w in (gio.vector_srs_wkt(_catalog_path(arcpy, l))
                                               for l in donor_layers + pa_layers) if w), None)
             clock = _Clock(arcpy)
-            proj, meta = gio.read_pixels(project_raster, fallback_srs_wkt=_fallback_wkt)
+            pa_bands = _band_names(arcpy, gio, project_raster)
+            donor_bands = _band_names(arcpy, gio, donor_raster)
+            s02.prereg.check_bands({f"Activity Area raster ({os.path.basename(project_raster)})": pa_bands,
+                                    f"Donor raster ({os.path.basename(donor_raster)})": donor_bands}, t0_year)
+            proj, meta = gio.read_pixels(project_raster, fallback_srs_wkt=_fallback_wkt, band_names=pa_bands)
             if proj.empty:
                 raise RuntimeError("No valid pixel in the Activity Area raster: check the raster and its band names.")
             meta["run_id"] = run_id_full
@@ -400,7 +404,7 @@ class STARRBaselineTool(object):
             donor_wkt, donor_geo = gio.raster_crs(donor_raster, _fallback_wkt)
             pa_x, pa_y = gio.pixel_xy(proj, meta, donor_wkt)
             donor, donor_meta = gio.read_pixels(
-                donor_raster, skip_bands=DONOR_BANDS_NOT_KEPT, fallback_srs_wkt=_fallback_wkt,
+                donor_raster, skip_bands=DONOR_BANDS_NOT_KEPT, fallback_srs_wkt=_fallback_wkt, band_names=donor_bands,
                 bounds=_donor_bounds(pa_x, pa_y, donor_geo, sval("donor_extent_km")),
                 progress=lambda share, n: arcpy.AddMessage(
                     f"    donor raster: {100 * share:.0f} % read, {n:,} valid pixels"))
@@ -1014,7 +1018,20 @@ def _write_reference_boundary(arcpy, gio, srb, df, donor_df, proj_df, out_dir, m
 
 # Bands of the GEE export that no step uses for the donor pool (their nodata still removes the pixel).
 DONOR_BANDS_NOT_KEPT = ("is_project", "is_donor", "NDVI_t0", "NDVI_slope_5yr", "ndvi_valid_years", "pixel_area_ha",
-                        "landcover_fine", "chm_mean_m")
+                        "landcover_fine", "chm_mean_m", "WRB2_CODE")
+
+
+def _band_names(arcpy, gio, path):
+    """Band names of a raster. When GDAL finds none in the file, those shown by ArcGIS."""
+    names = gio.raster_band_names(path)
+    if any(n.lower().startswith("band") for n in names):
+        try:
+            shown = [str(n).strip() for n in arcpy.Raster(path).bandNames]
+        except Exception:
+            shown = []
+        if len(shown) == len(names) and not any(n.lower().startswith("band") for n in shown):
+            return shown
+    return names
 
 
 class _Clock:

@@ -345,7 +345,6 @@ Bands written by `New_script/codes/Covariate_Extraction.js` (v12, STARR v1.0):
 | `elevation`, `slope_deg` | SRTM | ±200 m, ±10°, SMD |
 | `precip_mm_yr` | mean annual precipitation | SMD |
 | `TEXTURE_USDA` | USDA texture class of the dominant soil (HWSD2) | exact |
-| `WRB2_CODE` | soil group: removes non-soils; gives the texture class only when `TEXTURE_USDA` is missing | - |
 | `ecoregion` | RESOLVE `ECO_ID` | exact |
 | `woody_class` | 10 × land-cover group + canopy-height class (1–3). Groups come from `LULC_GROUPS` in Settings: 1 cropland, 3 forest, 4 shrubland, 5 grassland, 8 bare soil | exact |
 | `canopy_height_m` | canopy height, only if the map is older than T0 | SMD |
@@ -378,9 +377,9 @@ NDVI_2016
 NDVI_2017
 ```
 
-`WRB2_CODE` is mandatory. Step 02 reads the texture class from `TEXTURE_USDA`; without that band it falls back to the dominant texture of the soil group, which is approximate (Acrisols: 55% sandy loam, 43% clay loam).
+`TEXTURE_USDA` is mandatory: Step 02 matches the texture class exactly (Table 11). The soil group `WRB2_CODE` is not used.
 
-Categorical codes (`tenure`, `ecoregion`, `woody_class`, `TEXTURE_USDA`, `WRB2_CODE`) never enter the propensity score.
+Categorical codes (`tenure`, `ecoregion`, `woody_class`, `TEXTURE_USDA`) never enter the propensity score.
 
 ---
 
@@ -490,7 +489,7 @@ Before moving to Step 02, verify:
 [ ] extraction_report.json exists.
 [ ] project_n > 0.
 [ ] donor_n > 0.
-[ ] WRB2_CODE exists.
+[ ] TEXTURE_USDA exists.
 [ ] NDVI_YYYY bands were detected.
 [ ] continuous_covariates is not empty.
 [ ] CRS and transform are correct.
@@ -526,7 +525,7 @@ Purpose: build the matched reference set required by STARR v1.0 §7.3.4.5 and A1
 ## 8.1 Main operations
 
 1. Loads the specification (`DEFAULT_SPEC`, or the JSON in `STARR_SPEC_PATH`). If `STARR_REGISTERED_SPEC` points to the registered specification, any difference stops the run.
-2. Loads Activity Area and donor pixels from Step 01; reads the texture class from `TEXTURE_USDA` (or maps it from `WRB2_CODE` in older rasters).
+2. Loads Activity Area and donor pixels from Step 01; reads the texture class from `TEXTURE_USDA`.
 3. Requires the Table 11 columns: texture, elevation, slope, mean annual precipitation, 5-year mean NDVI, and tenure when a band exists (without it the run goes on and records `tenure_not_matched`; it is not recorded if tenure is declared uniform, or in a diagnostic run).
 4. Fits a logistic propensity model (IRLS, numpy/scipy only) on the continuous covariates of Table 11: elevation, slope, mean annual precipitation, `NDVI_mean_5yr`.
 5. Caliper on the logit PS: `0.2 × pooled SD` (Austin 2011) unless a fixed value is registered.
@@ -1214,7 +1213,7 @@ Before running the pipeline:
 [ ] The exclusion shapefiles overlap the raster extent.
 [ ] Project and donor rasters have the expected CRS and resolution.
 [ ] Project and donor rasters contain the same covariate bands.
-[ ] WRB2_CODE exists.
+[ ] TEXTURE_USDA exists.
 [ ] Annual NDVI bands follow the format NDVI_YYYY.
 [ ] DONOR_EXTENT_KM is selected intentionally.
 [ ] START_DATE is set in Covariate_Extraction.js.
@@ -1320,17 +1319,17 @@ Then re-enable one filter at a time.
 
 ---
 
-## 17.3 `WRB2_CODE` missing
+## 17.3 `TEXTURE_USDA` missing
 
 Cause:
 
 ```text
-The GEE covariate raster does not include WRB2_CODE.
+One of the two covariate rasters has no TEXTURE_USDA band, or the band names were lost (mosaic, clip or copy in ArcGIS).
 ```
 
 Fix:
 
-Re-export the project and donor covariate rasters with the `WRB2_CODE` band.
+Use the files exported by GEE as they are, from the same run. If the band is missing, export both rasters again with `Covariate_Extraction.js`.
 
 ---
 

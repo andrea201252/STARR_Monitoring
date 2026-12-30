@@ -258,7 +258,7 @@ def _open_raster(path):
     return vrt, names, len(tiles)
 
 
-def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progress=None):
+def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progress=None, band_names=None):
     """
     GeoTIFF covariate stack -> (df, meta). One row per valid pixel, in raster order, with grid_row,
     grid_col and one float32 column per band. All the bands are read together, strip by strip: only
@@ -268,10 +268,12 @@ def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progres
     bounds           : (xmin, ymin, xmax, ymax) in the CRS of the raster; the rest is not read.
     fallback_srs_wkt : CRS assumed when the raster has none (e.g. the one of an exclusion layer).
     progress         : callable(share between 0 and 1, valid pixels so far).
+    band_names       : names to use instead of those written in the file.
     """
     import time
     gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS") if _HAS_GDAL else None
     ds, names, n_tiles = _open_raster(path)
+    names = list(band_names or names)
     gt, srs_wkt = ds.GetGeoTransform(), ds.GetProjection() or fallback_srs_wkt or ""
     width, height = ds.RasterXSize, ds.RasterYSize
     is_geo = False
@@ -351,6 +353,11 @@ def make_lonlat_projector(srs_wkt, is_geographic):
     raise RuntimeError("Neither GDAL/osr nor pyproj can reproject the raster to "
                        "lon/lat. The ArcGIS Pro Python normally provides both; "
                        "check the raster CRS.")
+
+
+def raster_band_names(path):
+    """Band names of a raster, without reading its pixels."""
+    return _open_raster(path)[1]
 
 
 def raster_crs(path, fallback_srs_wkt=None):

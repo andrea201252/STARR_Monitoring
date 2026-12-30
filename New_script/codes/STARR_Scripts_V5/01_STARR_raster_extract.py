@@ -213,7 +213,7 @@ def detect_continuous_covariates(band_names):
     skip = {"is_project", "is_donor", "ndvi_valid_years", "pixel_area_ha",
             "lon", "lat", "precip_bin", "precip_bin_100mm", "precip_bin_250mm",
             # categorical bands: matched exactly in Step 02, never averaged
-            "WRB2_CODE", "TEXTURE_USDA", "tenure", "ecoregion", "woody_class",
+            "WRB2_CODE", *prereg.TEXTURE_BANDS, "tenure", "ecoregion", "woody_class",
             # v11: the pre-trend slope is tested in Step 03, so it is not matched on;
             # the stratum's audit bands are not covariates (CHM only stratifies).
             "NDVI_slope_5yr", "landcover_fine", "chm_mean_m"}

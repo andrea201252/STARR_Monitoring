@@ -88,7 +88,7 @@ as the connection. If Earth Engine split the export in tiles (`...-0000000000-00
 folder and choose any of them: they are read as one raster. The `[time]` lines show how long each part took.
 
 **Band names matter**: the covariate GeoTIFF must carry band descriptions
-(`TEXTURE_USDA`, `WRB2_CODE`, `ecoregion`, `elevation`, `slope_deg`, `precip_mm_yr`, `NDVI_<year>` for the
+(`TEXTURE_USDA`, `ecoregion`, `elevation`, `slope_deg`, `precip_mm_yr`, `NDVI_<year>` for the
 5 years before the start, `woody_class`). The tool computes `NDVI_mean_5yr`, the vegetation history of Table 11,
 and lists how each covariate is used. GEE exports these bands; GDAL reads
 them. If a raster has generic band names, set them once with

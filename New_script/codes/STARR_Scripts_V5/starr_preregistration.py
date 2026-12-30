@@ -185,6 +185,44 @@ DEFAULT_SPEC = {
 # TABLE 11 COVARIATES
 # ════════════════════════════════════════════════════════════════════════
 
+# Accepted names of the soil texture band (class codes). TEXTURE_USDA is the one written by GEE.
+TEXTURE_BANDS = ("TEXTURE_USDA", "texture_usda", "soil_texture", "SOIL_TEXTURE", "Soil_Texture",
+                 "soil_texture_class", "texture", "TEXTURE")
+
+
+def texture_band(*tables):
+    """Name of the soil texture band present in every list of columns, or None."""
+    return next((b for b in TEXTURE_BANDS if all(b in set(c) for c in tables)), None)
+
+
+def check_bands(rasters, t0_year, spec=None):
+    """Stops with a clear message when a covariate of Table 11 has no band.
+    rasters: {label: band names}. Quick: reads only the names, before the pixels."""
+    cfg = (spec or DEFAULT_SPEC)["pre_activity_vegetation"]
+    years = range(int(t0_year) - int(cfg["years_before_start"]), int(t0_year)) if t0_year else []
+    need = ["elevation", "slope_deg", "precip_mm_yr"] + [f"{cfg['index_prefix']}{y}" for y in years]
+    texture = texture_band(*rasters.values())
+    lines = []
+    for label, names in rasters.items():
+        missing = ([] if texture or texture_band(names) else ["soil texture (TEXTURE_USDA)"])
+        missing += [b for b in need if b not in names]
+        if missing:
+            lines += [f"{label}: missing {', '.join(missing)}.", f"  Bands found: {', '.join(names)}"]
+    if not lines and not texture:
+        lines = ["The soil texture band has a different name in the two rasters:"]
+        lines += [f"  {label}: {texture_band(names)}" for label, names in rasters.items()]
+    if not lines:
+        return
+    if any(all(str(n).lower().replace("_", "").startswith("band") for n in names) for names in rasters.values()):
+        lines.append("The band names were lost: it happens when the raster is mosaicked, clipped or copied in ArcGIS. "
+                     "Use the files exported by GEE as they are; if they are split in tiles, keep them in one "
+                     "folder and choose any of them.")
+    else:
+        lines.append("Table 11 of STARR requires these covariates: export the rasters again with "
+                     "Covariate_Extraction.js, and check the T0 year.")
+    raise RuntimeError("Covariate rasters not complete.\n" + "\n".join(lines))
+
+
 def add_vegetation_history(df, t0_year, spec=None):
     """Adds NDVI_mean_5yr = mean of the annual NDVI bands of the 5 years before the start date
     (NaN with fewer than min_valid_years_per_unit valid years). Returns the years used, or []
@@ -215,7 +253,7 @@ def table11_continuous(columns):
 def describe_table11(columns, years=()):
     """Lines that say how each covariate of Table 11 is used and which band gives it."""
     have = set(columns)
-    texture = "TEXTURE_USDA" if "TEXTURE_USDA" in have else ("WRB2_CODE" if "WRB2_CODE" in have else None)
+    texture = texture_band(have)
     tenure = next((c for c in ("tenure", "tenure_status", "Tenure", "TENURE") if c in have), None)
     span = f"{min(years)}-{max(years)}" if years else "5 years before the start"
     rows = [

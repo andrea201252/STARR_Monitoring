@@ -137,66 +137,21 @@ NDVI_BAND = re.compile(r"^NDVI\d?_(\d{4}|t0)$")
 MIN_VALID_SOC = float(os.environ.get("STARR_MIN_VALID_SOC", "0.0") or 0.0)
 
 # Table 11 mandatory columns.
-MANDATORY_COLUMNS = ["WRB2_CODE", "elevation", "slope_deg", "precip_mm_yr"]
+MANDATORY_COLUMNS = ["elevation", "slope_deg", "precip_mm_yr"]      # plus the soil texture class
+
+NO_TEXTURE = ("STEP 02 blocked: no soil texture band with the same name in the two rasters (STARR Table 11). Export "
+              f"it from GEE as TEXTURE_USDA (accepted names: {', '.join(prereg.TEXTURE_BANDS)}).")
 
 TENURE_COLUMN_CANDIDATES = ["tenure", "tenure_status", "Tenure", "TENURE",
                             "legal_status", "LegalStatus", "LEGAL_STATUS"]
 ECOREGION_COLUMN_CANDIDATES = ["ecoregion", "ECO_ID", "eco_id", "ECO_NAME", "eco_name"]
 WOODY_COLUMN_CANDIDATES = ["woody_class", "woody_cover_class", "lc_woody_class", "woody_type"]
 
-# ── WRB2_CODE → soil texture (HWSD2 v2.0 legend) ─────────────────────
-# Dominant USDA texture per soil group (data-driven from HWSD2_SMU.TEXTURE_USDA),
-# grouped into 5 classes:
-#   clay        ← Clay heavy, Silty clay, Clay light, Sandy clay
-#   clay_loam   ← Silty clay loam, Clay loam, Sandy clay loam
-#   loam        ← Silt, Silt loam, Loam
-#   sandy_loam  ← Sandy loam, Loamy sand
-#   sand        ← Sand
-# Non-soils (12, 16, 34, 35) and Technosols (31) are not mapped → discarded.
-WRB_TO_TEXTURE = {
-    1: "sandy_loam",   # Acrisols
-    2: "loam",         # Alisols
-    3: "loam",         # Andosols
-    4: "sandy_loam",   # Arenosols
-    5: "loam",         # Anthrosols
-    6: "loam",         # Chernozems
-    7: "loam",         # Calcisols
-    8: "clay_loam",    # Cambisols
-    9: "loam",         # Cryosols
-    10: "loam",        # Fluvisols
-    11: "clay",        # Ferralsols
-    13: "clay_loam",   # Gleysols
-    14: "loam",        # Gypsisols
-    15: "clay_loam",   # Histosols
-    17: "loam",        # Kastanozems
-    18: "loam",        # Leptosols
-    19: "loam",        # Luvisols
-    20: "sandy_loam",  # Lixisols
-    21: "clay",        # Nitisols
-    22: "loam",        # Phaeozems
-    23: "loam",        # Planosols
-    24: "sandy_loam",  # Plinthosols
-    25: "sandy_loam",  # Podzols
-    26: "sandy_loam",  # Regosols
-    27: "loam",        # Retisols
-    28: "loam",        # Solonchaks
-    29: "loam",        # Solonetz
-    30: "loam",        # Stagnosols
-    32: "loam",        # Umbrisols
-    33: "clay",        # Vertisols
-}
-
-# HWSD2 TEXTURE_USDA legend. When the rasters carry this band (Covariate_Extraction.js
-# v10), the texture class is read directly instead of being derived from the soil group.
+# HWSD2 TEXTURE_USDA legend (band of Covariate_Extraction.js).
 USDA_TEXTURE = {
     1: "clay_heavy", 2: "silty_clay", 3: "clay_light", 4: "silty_clay_loam",
     5: "clay_loam", 6: "silt", 7: "silt_loam", 8: "sandy_clay", 9: "loam",
     10: "sandy_clay_loam", 11: "sandy_loam", 12: "loamy_sand", 13: "sand",
-}
-
-WRB_NONDONOR_CODES = {
-    12: "Glaciers", 16: "Islands", 31: "Technosols(anthropic)",
-    34: "OpenWater", 35: "NoData",
 }
 
 
@@ -225,45 +180,26 @@ def find_file(base_dirs, stem, fmt="parquet"):
     raise FileNotFoundError(f"'{stem}' not found in {[str(b) for b in base_dirs]}")
 
 
-def wrb_to_texture(code):
-    try:
-        return WRB_TO_TEXTURE.get(int(float(code)))
-    except Exception:
-        return None
+def texture_labels(values, band):
+    """Class of each code: the HWSD2 name for TEXTURE_USDA, 'class_<code>' for a band with another
+    legend. None for codes that are not a texture class."""
+    codes = np.rint(np.asarray(values, dtype=np.float64))
+    if band == "TEXTURE_USDA":
+        legend = USDA_TEXTURE
+    else:
+        legend = {int(c): f"class_{int(c)}" for c in np.unique(codes[np.isfinite(codes)]) if c > 0}
+    return pd.Series(codes).map(legend)
 
 
-def assign_texture(df, usda=False):
-    """texture_class from the TEXTURE_USDA band (usda=True) or from WRB2_CODE."""
+def assign_texture(df, band="TEXTURE_USDA"):
+    """texture_class from the soil texture band; pixels without a valid class are removed."""
     df = df.copy()
-    if usda:
-        before = len(df)
-        df["texture_class"] = df["TEXTURE_USDA"].round().map(USDA_TEXTURE)
-        df = df[df["texture_class"].notna()].reset_index(drop=True)
-        print(f"    Texture filter: {before:,} → {len(df):,} px with a USDA texture class")
-        if len(df) == 0:
-            raise RuntimeError("No pixel with a valid TEXTURE_USDA code (1-13).")
-        return df
-    if "WRB2_CODE" not in df.columns:
-        raise ValueError("WRB2_CODE missing. Check GEE raster Step 01.")
-    df["texture_class"] = df["WRB2_CODE"].apply(wrb_to_texture)
     before = len(df)
-    unmapped = df.loc[df["texture_class"].isna(), "WRB2_CODE"]
+    df["texture_class"] = texture_labels(df[band], band).to_numpy()
     df = df[df["texture_class"].notna()].reset_index(drop=True)
-    print(f"    WRB filter: {before:,} → {len(df):,} valid px")
-    if len(unmapped) > 0:
-        vc = unmapped.round().astype("Int64").value_counts().sort_values(ascending=False)
-        frac = len(unmapped) / max(before, 1) * 100
-        known = [(c, n) for c, n in vc.items() if pd.notna(c) and int(c) in WRB_NONDONOR_CODES]
-        other = [(c, n) for c, n in vc.items() if pd.isna(c) or int(c) not in WRB_NONDONOR_CODES]
-        if known:
-            kk = ", ".join(f"{WRB_NONDONOR_CODES[int(c)]}(code{int(c)})×{int(n):,}" for c, n in known)
-            print(f"    WRB2_CODE non-donor excluded (expected, {frac:.2f}%): {kk}")
-        if other:
-            oo = ", ".join(f"code{c}×{int(n):,}" for c, n in other)
-            print(f"    ⚠ UNEXPECTED WRB2_CODE not mapped: {oo}")
-            print(f"      → if they are real soils, add them to WRB_TO_TEXTURE.")
+    print(f"    Texture filter: {before:,} → {len(df):,} px with a texture class")
     if len(df) == 0:
-        raise RuntimeError("No valid pixel after WRB filter: see the unmapped codes above.")
+        raise RuntimeError(f"No pixel with a valid soil texture class in the band {band}.")
     return df
 
 
@@ -337,14 +273,11 @@ def select_donor_rows(donor_df, project_columns, meta, spec_path=None):
     then need coordinates and pixel ids."""
     spec = resolve_spec(spec_path)
     m = spec["matching"]
-    usda = "TEXTURE_USDA" in donor_df.columns and "TEXTURE_USDA" in project_columns
-    code = "TEXTURE_USDA" if usda else "WRB2_CODE"
-    legend = USDA_TEXTURE if usda else WRB_TO_TEXTURE
-    if code not in donor_df.columns:
-        raise ValueError(f"{code} missing. Check GEE raster Step 01.")
-    v = donor_df[code].to_numpy()
-    v = np.rint(v) if usda else np.trunc(v)
-    keep = np.isin(v, list(legend))
+    band = prereg.texture_band(donor_df.columns, project_columns)
+    if band is None:
+        raise RuntimeError(NO_TEXTURE)
+    texture = texture_labels(donor_df[band], band)
+    keep = texture.notna().to_numpy(copy=True)
     for c in dict.fromkeys(ps_covariates(spec, meta) + list(m.get("pair_tolerances") or {})):
         if c in donor_df.columns:                          # a missing column stops run_matching_step
             keep &= ~np.isnan(donor_df[c].to_numpy())
@@ -358,8 +291,7 @@ def select_donor_rows(donor_df, project_columns, meta, spec_path=None):
     cap = spec["donor_pool"]["donor_cap_n"]
     if cap is None or len(rows) <= int(cap):
         return rows
-    texture = pd.Series(v[rows]).map(legend)
-    out = rows[_cap_positions(texture, int(cap), int(spec["donor_pool"]["donor_cap_seed"]))]
+    out = rows[_cap_positions(texture.iloc[rows], int(cap), int(spec["donor_pool"]["donor_cap_seed"]))]
     print(f"    Stratified donor cap by texture_class: {len(rows):,} → {len(out):,} "
           f"(seed {spec['donor_pool']['donor_cap_seed']})")
     return out
@@ -839,13 +771,15 @@ def run_matching_step(base_dirs=None, output_dir=None,
                 "NDVI_mean_5yr, computed from the NDVI_<year> bands of the 5 years before the start). "
                 "Export them from GEE (Covariate_Extraction.js) and re-run Step 01.")
 
-    usda = "TEXTURE_USDA" in proj_df.columns and "TEXTURE_USDA" in donor_df.columns
-    texture_source = ("HWSD2 TEXTURE_USDA (USDA texture class of the dominant soil)" if usda else
-                      "dominant texture of the WRB2 soil group (approximate: re-export with TEXTURE_USDA)")
+    band = prereg.texture_band(proj_df.columns, donor_df.columns)
+    if band is None:
+        raise RuntimeError(NO_TEXTURE)
+    texture_source = ("HWSD2 TEXTURE_USDA (USDA texture class of the dominant soil)" if band == "TEXTURE_USDA"
+                      else f"band {band}, classes matched by code (describe source and legend in the PDD)")
     print("\n[1] Texture class and categorical covariates")
     print(f"    Texture source: {texture_source}")
-    proj_df = assign_texture(proj_df, usda)
-    donor_df = assign_texture(donor_df, usda)
+    proj_df = assign_texture(proj_df, band)
+    donor_df = assign_texture(donor_df, band)
 
     compliance_issues = []
     tenure_col = detect_col(proj_df, donor_df, TENURE_COLUMN_CANDIDATES)

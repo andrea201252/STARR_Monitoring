@@ -19,7 +19,7 @@ rasterio = pytest.importorskip("rasterio")
 from shapely.geometry import GeometryCollection, LineString, Point, box  # noqa: E402
 
 CRS, PX, X0, Y0 = "EPSG:32734", 30.0, 300_000.0, 9_460_000.0
-BANDS = ["NDVI_t0", "NDVI_2016", "NDVI_2017", "elevation", "WRB2_CODE"]
+BANDS = ["NDVI_t0", "NDVI_2016", "NDVI_2017", "elevation", "TEXTURE_USDA"]
 
 
 def load(path, name):

@@ -54,9 +54,9 @@ def scene():
     forest = field(4) > 1.0
     fields = {"elevation": 600 + 40 * field(30), "slope_deg": np.abs(4 + 2 * field(6)),
               "precip_mm_yr": 1600 + 10 * field(50),
-              "WRB2_CODE": np.where(field(40) > 1.0, 9.0, 3.0)}
+              "TEXTURE_USDA": np.where(field(40) > 1.0, 9.0, 3.0)}
     eligible = ~lmz & ~forest
-    score = np.exp(1.5 * field(20)) * eligible * (fields["WRB2_CODE"] == 3)
+    score = np.exp(1.5 * field(20)) * eligible * (fields["TEXTURE_USDA"] == 3)
     idx = rng.choice(NY * NX, 1500, replace=False, p=(score / score.sum()).ravel())
     donor, project = cells(eligible, fields), cells(pa, fields)
     r, c = np.unravel_index(np.repeat(idx, 2), (NY, NX))          # donors reused
@@ -98,7 +98,7 @@ def test_unmatched_land_is_comparable(scene, result):
     for k in rb.ENVELOPE_CONTINUOUS:
         v, m = scene["fields"][k], scene["fields"][k][scene["m2"]]
         assert v[un].min() >= m.min() and v[un].max() <= m.max()
-    assert set(scene["fields"]["WRB2_CODE"][un]) == {3.0}
+    assert set(scene["fields"]["TEXTURE_USDA"][un]) == {3.0}
 
 
 def test_core_encloses_the_requested_weight_and_zones_add_up(result):

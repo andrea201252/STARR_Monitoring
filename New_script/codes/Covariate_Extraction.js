@@ -12,7 +12,7 @@
 //
 // COVARIATES (Table 11, §7.3.4.6, Annex 1 A1.3.1)      band             use in Step 02
 //   Soil texture (USDA class, HWSD2)                   TEXTURE_USDA     exact
-//   Soil group (non-soil mask, fallback for texture)   WRB2_CODE        -
+//   (WRB2_CODE is only a mask that removes non-soils: not exported since 2026-12-30)
 //   Elevation / slope (SRTM)                           elevation, slope_deg   ±200 m / ±10° + SMD
 //   Mean annual precipitation (WorldClim)              precip_mm_yr     SMD
 //   Level-3 ecoregion (RESOLVE ECO_ID)                 ecoregion        exact
@@ -702,7 +702,6 @@ var covStackCore = ndviT0
   .addBands(elevation)
   .addBands(slopeDeg)
   .addBands(precip)
-  .addBands(hwsd2)
   .addBands(textureUsda)
   .addBands(ecoregion)
 
@@ -931,7 +930,7 @@ var sourceRows = ndviYears.map(function (n) {
     'ee.Terrain.slope', 'As elevation'),
   source('precip_mm_yr', 'continuous', 'WorldClim', 'WORLDCLIM/V1/BIO bio12', '1960-1990 normals',
     '1 km', 'None', 'Climate normal older than the pre-activity period'),
-  source('WRB2_CODE', 'non-soil mask', 'FAO & IIASA', 'HWSD v2.0 SMU (sat-io community catalog)',
+  source('WRB2_CODE', 'non-soil mask, not exported', 'FAO & IIASA', 'HWSD v2.0 SMU (sat-io community catalog)',
     'published 2023', '1 km', 'Codes 12, 16, 31, 34, 35 excluded',
     'Dominant soil of each map unit; licence CC BY-NC-SA 3.0'),
   source('TEXTURE_USDA', 'exact', 'FAO & IIASA', 'HWSD v2.0 SMU (sat-io community catalog)',
