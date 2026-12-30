@@ -427,6 +427,7 @@ def read_pixels(path, skip_bands=(), bounds=None, fallback_srs_wkt=None, progres
         "raster_is_geographic": is_geo,
         "geotransform": gt,
         "shape": (height, width),
+        "window": (c0, r0, c1, r1),
         "n_tiles": n_tiles,
         "note": note,
     }

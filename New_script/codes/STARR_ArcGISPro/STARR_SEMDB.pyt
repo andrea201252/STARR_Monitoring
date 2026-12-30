@@ -87,7 +87,7 @@ def _step05_params(add, required):
     add("carbon_model_bias_tC_ha", "Model bias (tC/ha)", "GPDouble", optional=True, category=CAT_ERR)
     add("carbon_model_bias_se_tC_ha", "Standard error of the bias (tC/ha)", "GPDouble", optional=True, category=CAT_ERR)
     add("use_block_ci", "Error by spatial blocks (conservative)", "GPBoolean", True, True, category=CAT_ERR)
-    add("block_size_m", "Block size (m)", "GPDouble", 500.0, True, category=CAT_ERR)
+    add("block_size_m", "Block size of the error (m)", "GPDouble", 500.0, True, category=CAT_ERR)
     add("luc_map_overall_accuracy", "Land-cover map accuracy (0-1)", "GPDouble", optional=True, category=CAT_ERR)
     add("ra_cloud_cover_pct", "Cloud cover over the Reference Area (%)", "GPDouble", optional=True, category=CAT_ERR)
 
@@ -290,7 +290,7 @@ class STARRBaselineTool(object):
         add("n_donor_sample", "Maximum donor pixels (0 = all)", "GPLong", 800000, True, category=CAT_MATCH)
         add("matching_spec_json", "Matching rules of the project (JSON)", "DEFile", optional=True, category=CAT_MATCH)
         add("registered_spec_json", "Registered matching rules to enforce (JSON)", "DEFile", optional=True, category=CAT_MATCH)
-        add("ra_bandwidth_m", "Smoothing distance (m)", "GPDouble", 500.0, True, category=CAT_MAP)
+        add("ra_bandwidth_m", "Drawing of the map: smoothing (m)", "GPDouble", 500.0, True, category=CAT_MAP)
         add("ra_core_weight_pct", "Matched pixels in the main zones (%)", "GPDouble", 95.0, True, category=CAT_MAP)
         _step05_params(add, required=False)
         return P
@@ -364,6 +364,7 @@ class STARRBaselineTool(object):
             arcpy.AddMessage("=" * 64)
             arcpy.AddMessage(f"STARR SEMDB | {project_name} | {run_id_full}")
             arcpy.AddMessage("=" * 64)
+            arcpy.AddMessage("Fields: " + "; ".join(f"{q.name}={q.valueAsText}" for q in parameters if q.valueAsText))
 
             backend = _install_parquet_fallback()
             arcpy.AddMessage(f"Parquet backend: {backend}")
@@ -400,9 +401,16 @@ class STARRBaselineTool(object):
                 raise RuntimeError("No valid pixel in the Activity Area raster: check the raster and its band names.")
             meta["run_id"] = run_id_full
             meta["t0_year"] = t0_year
+            km = str(sval("donor_extent_km") or "full").lower()
+            meta["donor_extent_km"] = "full" if km == "full" else float(km)      # goes in the matching specification
             arcpy.AddMessage(f"  Project pixels : {len(proj):,}")
             clock("Activity Area raster read")
 
+            if km == "full":
+                arcpy.AddMessage("  Donor distance : full (the whole donor raster)")
+            else:
+                arcpy.AddWarning(f"  Donor distance : only within {km} km of the Activity Area. STARR A1.2.2: a distance limit must be "
+                                 "justified in the PDD. It is recorded in the matching rules; 'full' needs no justification.")
             # Only the donor pixels in reach are read; the audit bands are not kept in memory.
             donor_wkt, donor_geo = gio.raster_crs(donor_raster, _fallback_wkt)
             pa_x, pa_y = gio.pixel_xy(proj, meta, donor_wkt)
@@ -419,11 +427,11 @@ class STARRBaselineTool(object):
             clock("donor raster read")
             checks = []
             if "mosaic" in donor_meta["note"]:
-                checks = chk.mosaic_against_tiles(donor_raster, donor_meta, donor)
+                checks = chk.mosaic_against_tiles(donor_raster, donor_meta)
                 _say_checks(arcpy, checks)
                 clock("mosaic compared with the original tiles")
             share = chk.valid_share_by_quarter(donor, donor_meta)
-            arcpy.AddMessage("  Valid donor pixels by quarter of the raster: "
+            arcpy.AddMessage("  Valid donor pixels by quarter of the land read: "
                              + ", ".join(f"{q} {v:g} %" for q, v in share.items()))
 
             veg_years = s02.prereg.add_vegetation_history(proj, t0_year)

@@ -293,5 +293,7 @@ def test_a_hole_in_the_mosaic_is_seen(tmp_path):
             mosaic[:, 210:230, 380:400] = NODATA
         write(0, 0, mosaic, False)
         path = tmp_path / "cov-0000000000-0000000000.tif"
-        df, meta = gio.read_pixels(path)
-        assert "mosaic" in meta["note"] and [x[0] for x in chk.mosaic_against_tiles(path, meta, df)] == level
+        for bounds in (None, (600_100, 8_098_000, 601_500, 8_099_900)):      # also with a donor distance
+            df, meta = gio.read_pixels(path, bounds=bounds)
+            assert "mosaic" in meta["note"] and [x[0] for x in chk.mosaic_against_tiles(path, meta)] == level
+            assert min(chk.valid_share_by_quarter(df, meta).values()) > 95

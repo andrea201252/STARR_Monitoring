@@ -776,11 +776,6 @@ def run_matching_step(base_dirs=None, output_dir=None,
     out_dir = Path(output_dir) if output_dir else base_dirs[0].parent / STEP_DIRNAME
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    spec = resolve_spec(spec_path)
-    reg_check = prereg.verify_registered(spec, REGISTERED_SPEC_PATH)
-    m = spec["matching"]
-    bal = spec["balance"]
-
     if proj_df is None:
         proj_df = load_df(find_file(base_dirs, "project_pixels_raw"))
     if donor_df is None:
@@ -789,6 +784,14 @@ def run_matching_step(base_dirs=None, output_dir=None,
         rp = base_dirs[0] / "extraction_report.json"
         meta = json.load(open(rp)) if rp.exists() else {}
     run_id = meta.get("run_id", "")
+
+    spec = resolve_spec(spec_path)
+    extent = meta.get("donor_extent_km")                 # A1.2.2: a distance limit is part of the specification
+    if extent not in (None, "", "full", "FULL"):
+        spec["donor_pool"]["additional_distance_screen_km"] = float(extent)
+    reg_check = prereg.verify_registered(spec, REGISTERED_SPEC_PATH)
+    m = spec["matching"]
+    bal = spec["balance"]
 
     if verbose:
         print(f"\n{'=' * 60}")

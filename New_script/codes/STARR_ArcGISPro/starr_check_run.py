@@ -17,23 +17,27 @@ import starr_geo_io as gio
 FAIL, NOTE, OK = "FAIL", "NOTE", "OK"
 
 
-def mosaic_against_tiles(path, meta, df):
+def mosaic_against_tiles(path, meta):
     """A mosaic replaces the original tiles: every pixel of the tiles still in the folder must be in it,
-    with the same elevation. Returns the list of (level, text)."""
+    with the same elevation. The whole mosaic is checked, whatever the donor distance of the run.
+    Returns the list of (level, text)."""
     out = []
-    grid = np.full(meta["shape"], np.nan, dtype=np.float32)
-    grid[df["grid_row"].to_numpy(), df["grid_col"].to_numpy()] = df["elevation"].to_numpy()
-    gt = meta["geotransform"]
+    skip = [b for b in meta["band_names"] if b != "elevation"]
     for tile in gio.other_tiles(path):
-        t, m = gio.read_pixels(tile, alone=True, skip_bands=[b for b in meta["band_names"] if b != "elevation"])
+        t, m = gio.read_pixels(tile, alone=True, skip_bands=skip)
         name = os.path.basename(tile)
         if t.empty:
             continue
         x, y = gio.cell_center_coords(m["geotransform"], t["grid_row"].to_numpy(), t["grid_col"].to_numpy())
-        col, row = gio.world_to_pixel(gt, x, y)
-        inside = (row >= 0) & (row < grid.shape[0]) & (col >= 0) & (col < grid.shape[1])
-        v = np.full(len(t), np.nan)
-        v[inside] = grid[row[inside], col[inside]]
+        try:                                                # the same land, read from the mosaic
+            d, _ = gio.read_pixels(path, skip_bands=skip, band_names=meta["band_names"],
+                                   bounds=(x.min(), y.min(), x.max(), y.max()))
+        except RuntimeError:                                # the mosaic does not reach the tile
+            d = t.iloc[:0]
+        col, row = gio.world_to_pixel(meta["geotransform"], x, y)
+        key = lambda r, c: r.astype(np.int64) * meta["shape"][1] + c
+        have = pd.Series(d["elevation"].to_numpy(), index=key(d["grid_row"].to_numpy(), d["grid_col"].to_numpy()))
+        v = have.reindex(key(row, col)).to_numpy(np.float64)
         lost = int(np.isnan(v).sum())
         wrong = int((np.abs(v - t["elevation"].to_numpy()) > 0.01).sum())
         level = FAIL if lost > 0.001 * len(t) or wrong else OK
@@ -43,11 +47,12 @@ def mosaic_against_tiles(path, meta, df):
 
 
 def valid_share_by_quarter(df, meta):
-    """Share of valid pixels in the four quarters of the raster: a hole in the data is seen at once."""
-    h, w = meta["shape"]
-    south, east = df["grid_row"].to_numpy() >= h // 2, df["grid_col"].to_numpy() >= w // 2
-    n = np.bincount(south * 2 + east, minlength=4)
-    size = [(h // 2) * (w // 2), (h // 2) * (w - w // 2), (h - h // 2) * (w // 2), (h - h // 2) * (w - w // 2)]
+    """Share of valid pixels in the four quarters of the part of the raster that was read: a hole in the
+    data is seen at once."""
+    c0, r0, c1, r1 = meta["window"]
+    rm, cm = (r0 + r1) // 2, (c0 + c1) // 2
+    n = np.bincount((df["grid_row"].to_numpy() >= rm) * 2 + (df["grid_col"].to_numpy() >= cm), minlength=4)
+    size = [(rm - r0) * (cm - c0), (rm - r0) * (c1 - cm), (r1 - rm) * (cm - c0), (r1 - rm) * (c1 - cm)]
     return dict(zip(("NW", "NE", "SW", "SE"), (100.0 * n / np.maximum(size, 1)).round(1).tolist()))
 
 

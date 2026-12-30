@@ -38,7 +38,8 @@ PARAM_HELP = {
                           "Load the land eligible as donor. Leave empty when the land "
                           "that is not eligible is already in the donor exclusions.",
     "donor_extent_km": "Largest distance of the donor pixels from the Activity Area. 'full' = the whole donor raster. A "
-                       "smaller value is faster, but it may leave too few comparable pixels.",
+                       "smaller value is faster, but it may leave too few comparable pixels, and STARR (A1.2.2) asks to "
+                       "justify a distance limit in the PDD. Keep 'full' for the final run.",
     # ── matching ──
     "k_neighbours": "How many reference pixels are matched to each Activity Area pixel. 1 = the most similar one. It is "
                     "part of the registered specification: do not change it after seeing the results.",
@@ -52,7 +53,8 @@ PARAM_HELP = {
                             "stops if any rule differs. Load it at every run after the registration.",
     # ── reference area map ──
     "ra_bandwidth_m": "Drawing of the Reference Area: distance (m) used to group nearby matched pixels. Larger = "
-                      "smoother and wider area. It changes the map, never the baseline.",
+                      "smoother and wider area. It changes the map, never the baseline, and it is not the block size of "
+                      "the error (field of Step 05). Keep 500.",
     "ra_core_weight_pct": "Drawing of the Reference Area: share (%) of the matched pixels held by the main zones. The "
                           "others become small isolated zones. It changes the map, never the baseline.",
     # ── step 05 ──
