@@ -451,6 +451,18 @@ def make_lonlat_projector(srs_wkt, is_geographic):
                        "check the raster CRS.")
 
 
+def points_in_pixels(df, meta, x, y):
+    """True for the points x, y (CRS of the raster) that fall in one of the pixels of df."""
+    n_rows, n_cols = meta["shape"]
+    mask = np.zeros((n_rows, n_cols), dtype=bool)
+    mask[df["grid_row"].to_numpy(), df["grid_col"].to_numpy()] = True
+    col, row = world_to_pixel(meta["geotransform"], x, y)
+    ok = (row >= 0) & (row < n_rows) & (col >= 0) & (col < n_cols)
+    out = np.zeros(len(col), dtype=bool)
+    out[ok] = mask[row[ok], col[ok]]
+    return out
+
+
 def raster_band_names(path):
     """Band names of a raster, without reading its pixels."""
     return _open_raster(path)[1]

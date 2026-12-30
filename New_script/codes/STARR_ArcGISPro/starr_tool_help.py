@@ -27,6 +27,10 @@ PARAM_HELP = {
                         "(required), protected areas, mining, other carbon projects, plantations, land that is not "
                         "eligible. Do not load layers of land to keep (non-forest, eligible). Activity Area pixels "
                         "are always removed. If a map layer has a selection, only the selected features are used.",
+    "pa_eligible": "Eligible areas of the Activity Area, always required. Load the polygon layer of the land that can be "
+                   "planted and credited: only the pixels INSIDE it are kept, then the Activity Area exclusions are "
+                   "removed. The dissolved layer is saved in 01_extract as pa_eligible_dissolved.shp. Then check the "
+                   "Activity Area (ha) field.",
     "pa_exclusions": "Land to REMOVE from the Activity Area. Load a polygon layer, better if already dissolved: "
                      "pre-existing woody vegetation, roads, settlements, water, areas not planted. Leave empty when "
                      "the Activity Area boundary is already net. Then check the Activity Area (ha) field.",

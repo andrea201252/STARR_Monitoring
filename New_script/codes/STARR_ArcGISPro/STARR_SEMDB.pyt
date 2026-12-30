@@ -277,6 +277,7 @@ class STARRBaselineTool(object):
         add("output_folder", "Output folder", "DEFolder")
         add("donor_exclusions", "Donor exclusions: land to REMOVE (dissolved polygons)", "GPFeatureLayer",
             optional=True, multi=True)
+        add("pa_eligible", "Eligible areas of the Activity Area: keep ONLY inside", "GPFeatureLayer", multi=True)
         add("pa_exclusions", "Activity Area exclusions: land to REMOVE (dissolved polygons)", "GPFeatureLayer",
             optional=True, multi=True)
         add("eligible_shapefile", "Eligible donor land: keep ONLY inside (optional)", "GPFeatureLayer", optional=True)
@@ -384,9 +385,10 @@ class STARRBaselineTool(object):
             arcpy.AddMessage("\n[STEP 01] " + STEP_HELP["01"])
             donor_layers = _layer_list(p["donor_exclusions"])
             pa_layers = _layer_list(p["pa_exclusions"])
+            pa_eligible = _layer_list(p["pa_eligible"])
             # Used only if a covariate raster has no CRS: take it from the exclusion layers.
             _fallback_wkt = next((w for w in (gio.vector_srs_wkt(_catalog_path(arcpy, l))
-                                              for l in donor_layers + pa_layers) if w), None)
+                                              for l in donor_layers + pa_eligible + pa_layers) if w), None)
             clock = _Clock(arcpy)
             pa_bands = _band_names(arcpy, gio, project_raster)
             donor_bands = _band_names(arcpy, gio, donor_raster)
@@ -430,6 +432,13 @@ class STARRBaselineTool(object):
                     arcpy.AddWarning("  " + problem)
 
             pixel_ha = gio.raster_pixel_area_ha_gdal(project_raster)
+            if pa_eligible:
+                proj = _exclude(arcpy, gio, excl, proj, meta, pa_eligible, project_raster, pixel_ha,
+                                d01, "pa_eligible_dissolved", "Activity Area eligible land", keep_inside=True)
+                clock("Activity Area eligible land")
+            else:
+                arcpy.AddWarning("  " + excl.missing_pa_eligible_warning())
+            meta["pa_eligible_applied"] = bool(pa_eligible)
             if pa_layers:
                 proj = _exclude(arcpy, gio, excl, proj, meta, pa_layers, project_raster, pixel_ha,
                                 d01, "pa_exclusions_dissolved", "Activity Area exclusions")
@@ -442,12 +451,12 @@ class STARRBaselineTool(object):
 
             in_pa = gio.pixels_at(donor, donor_meta, pa_x, pa_y)      # every Activity Area pixel, also the excluded ones
             arcpy.AddMessage(f"  Activity Area pixels removed from the donor pool: {int(in_pa.sum()):,}")
-            n_absent = len(pa_x) - int(in_pa.sum())
+            net_x, net_y = gio.pixel_xy(proj, meta, donor_wkt)
+            n_absent = int((~gio.points_in_pixels(donor, donor_meta, net_x, net_y)).sum())
             if n_absent > 0:
                 arcpy.AddWarning(
-                    f"  {n_absent:,} Activity Area pixels ({n_absent * pixel_ha:,.0f} ha) are not in the donor raster: they "
-                    "are forest at T0 or outside the host region. Check their eligibility and put the land that is not "
-                    "eligible in 'Activity Area exclusions'.")
+                    f"  {n_absent:,} pixels of the net Activity Area ({n_absent * pixel_ha:,.0f} ha) are not in the donor "
+                    "raster: they are forest at T0 or outside the host region. Check them: forest at T0 is not eligible.")
             donor = gio.keep_rows(donor, ~in_pa)
             if donor_layers:
                 donor = _exclude(arcpy, gio, excl, donor, donor_meta, donor_layers, donor_raster, pixel_ha,
@@ -1137,9 +1146,10 @@ def _exclude(arcpy, gio, excl, df, meta, layers, raster, pixel_ha, out_dir, name
         inside = mask[df["grid_row"].to_numpy(), df["grid_col"].to_numpy()] > 0
         del mask
         if keep_inside:
-            arcpy.AddMessage(f"  {group}: {int(inside.sum()):,} of {len(df):,} donor pixels kept")
+            arcpy.AddMessage(f"  {group}: {int(inside.sum()):,} of {len(df):,} pixels kept "
+                             f"({100 * inside.mean():.1f} %, {int(inside.sum()) * pixel_ha:,.0f} ha)")
             if not inside.any():
-                raise RuntimeError(f"{group}: no donor pixel is inside the layer.")
+                raise RuntimeError(f"{group}: no pixel is inside the layer. Check it.")
             out = gio.keep_rows(df, inside)
         else:
             audit = excl.removal_audit(len(df), int(inside.sum()), group, meta["pixel_size"], pixel_ha)

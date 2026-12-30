@@ -77,6 +77,8 @@ missing. Each step starts with a line that says what it does and what to check.
 The texts are in `starr_tool_help.py`. After changing a text or a field run `python make_tool_help.py`
 (any Python): it rewrites the `.pyt.xml` files read by ArcGIS Pro.
 
+*Eligible areas of the Activity Area* is required: only the pixels inside this layer are kept.
+
 Exclusions: *Donor exclusions* and *Activity Area exclusions* take one or more polygon layers of the land
 to **remove**. They are dissolved into one polygon, saved in `01_extract/`. Activity Area pixels are always
 removed from the donor pool. Layers of land to keep do not go there.

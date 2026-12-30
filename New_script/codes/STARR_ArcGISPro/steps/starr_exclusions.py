@@ -88,3 +88,8 @@ def missing_donor_exclusions_warning():
     return ("No donor exclusion layer: the Leakage Monitoring Zone, protected areas, mining and other "
             "projects are still in the donor pool. STARR v1.0 requires their exclusion (§7.3.4.4, "
             "§7.3.4.8, A1.2.2).")
+
+
+def missing_pa_eligible_warning():
+    return ("No layer of the eligible land of the Activity Area: every pixel inside the boundary, net of the "
+            "exclusions, is treated as eligible. Load the layer of the eligible areas.")

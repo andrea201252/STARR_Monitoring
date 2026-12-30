@@ -17,6 +17,7 @@ Each one is a polygon shapefile, better if already dissolved; several files are 
 here into one polygon, saved in 01_extract/. The pixels of the Activity Area are always
 removed from the donor pool.
 
+  pa_eligible        eligible land of the Activity Area: only the pixels INSIDE it are kept.
   eligible_shapefile (optional) works the other way round: the donor keeps only the pixels
                      INSIDE it (land eligible as donor).
 
@@ -139,6 +140,8 @@ PLOT_MAX_DONOR_BOXES = 50_000
 # together. None = no layer. They can be passed to run_extraction() (recommended).
 DONOR_EXCLUSIONS = None
 PA_EXCLUSIONS    = None
+# Eligible land of the Activity Area: only the pixels INSIDE this layer are kept, then PA_EXCLUSIONS.
+PA_ELIGIBLE = None
 # Optional: the donor keeps only the pixels INSIDE this layer (land eligible as donor).
 ELIGIBLE_SHAPEFILE = None
 
@@ -507,13 +510,13 @@ def exclude_layers(df, paths, crs, pixel_size, group, out_shp=None):
     return df, {**info, **audit}
 
 
-def keep_eligible(df, path, crs, pixel_size):
-    """Keep only the donor pixels inside the eligible land."""
-    geom, info = dissolve_layers(path, crs, "Eligible land")
+def keep_eligible(df, path, crs, pixel_size, group="Eligible donor land", out_shp=None):
+    """Keep only the pixels inside the eligible land."""
+    geom, info = dissolve_layers(path, crs, group, out_shp)
     inside = excl.pixels_inside(df, pixel_size, _burn(geom))
-    print(f"    Eligible land: {int(inside.sum()):,} of {len(df):,} donor pixels kept")
+    print(f"    {group}: {int(inside.sum()):,} of {len(df):,} pixels kept ({100 * inside.mean():.1f} %)")
     if not inside.any():
-        raise RuntimeError("No donor pixel is inside the eligible land: check the layer.")
+        raise RuntimeError(f"{group}: no pixel is inside the layer. Check it.")
     out = df.loc[inside].reset_index(drop=True)
     return out, {**info, "pixels_before": len(df), "pixels_after": len(out)}
 
@@ -782,7 +785,8 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
                    run_id_base=None,
                    donor_exclusions=None,
                    pa_exclusions=None,
-                   eligible_shapefile=None):
+                   eligible_shapefile=None,
+                   pa_eligible=None):
     """
     Returns (proj_df, donor_df, meta, out_dir).
 
@@ -798,6 +802,8 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
     donor_exclusions, pa_exclusions : path | list of paths | None
         Polygon shapefiles of the land to REMOVE from the donor pool / the Activity Area.
         Several files are dissolved into one polygon.
+    pa_eligible : path | list of paths | None
+        Eligible land of the Activity Area: only the pixels inside it are kept, then pa_exclusions apply.
     eligible_shapefile : path | None
         Optional: the donor keeps only the pixels inside it.
 
@@ -811,6 +817,7 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
     _run_id_base     = run_id_base     if run_id_base     is not None else RUN_ID_BASE
     _donor_excl = donor_exclusions if donor_exclusions else DONOR_EXCLUSIONS
     _pa_excl    = pa_exclusions if pa_exclusions else PA_EXCLUSIONS
+    _pa_elig    = pa_eligible if pa_eligible else PA_ELIGIBLE
     _eligible   = eligible_shapefile if eligible_shapefile else ELIGIBLE_SHAPEFILE
 
     # ── TIF pattern: if RUN_ID_BASE is empty use a pure wildcard ─────────
@@ -849,8 +856,9 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         print(f"Donor extent       : {extent_label}")
         _n = lambda v: "none" if not v else (Path(v).name if isinstance(v, (str, Path)) else f"{len(v)} files")
         print(f"Donor exclusions   : {_n(_donor_excl)}")
+        print(f"PA eligible land   : {_n(_pa_elig)}")
         print(f"PA exclusions      : {_n(_pa_excl)}")
-        print(f"Eligible land      : {_n(_eligible)}")
+        print(f"Donor eligible land: {_n(_eligible)}")
         print(f"Output: {out_dir}")
         print(f"{'='*65}")
 
@@ -870,8 +878,14 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
     # Every Activity Area pixel, before any filter: none of them can be a donor.
     pa_all = proj_df[["lon", "lat"]].copy()
 
-    print("\n[2b] PA exclusions, edge and sample...")
+    print("\n[2b] PA eligible land, exclusions, edge and sample...")
     n_pa_read = len(proj_df)
+    if _pa_elig:
+        proj_df, excl_audit["activity_area_eligible"] = keep_eligible(
+            proj_df, _pa_elig, crs_src, pixel_size, "Activity Area eligible land", out_dir / "pa_eligible_dissolved.shp")
+    else:
+        excl_audit["warnings"].append(excl.missing_pa_eligible_warning())
+        print(f"    WARNING — {excl_audit['warnings'][-1]}")
     if _pa_excl:
         proj_df, excl_audit["activity_area"] = exclude_layers(
             proj_df, _pa_excl, crs_src, pixel_size, "Activity Area exclusions",
@@ -948,6 +962,7 @@ def run_extraction(base_dirs=None, output_dir=None, verbose=True,
         "raster_transform":      tr_dict,
         "donor_exclusions_applied": bool(_donor_excl),
         "pa_exclusions_applied":    bool(_pa_excl),
+        "pa_eligible_applied":      bool(_pa_elig),
         "activity_area_net_ha":     n_pa_raw * pixel_size ** 2 / 10_000.0,
     }
 

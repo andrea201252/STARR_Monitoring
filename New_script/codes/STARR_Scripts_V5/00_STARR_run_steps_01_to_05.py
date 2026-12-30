@@ -60,6 +60,8 @@ BASE_DIR: str = ""  # e.g. "/path/to/my/data"
 #   PA_EXCLUSIONS:    pre-existing woody vegetation, roads, settlements, areas not planted...
 DONOR_EXCLUSIONS: str | list | None = None   # e.g. "/path/to/donor_exclusions.shp"
 PA_EXCLUSIONS:    str | list | None = None   # e.g. "/path/to/pa_exclusions.shp"
+# Eligible land of the Activity Area: only the pixels INSIDE it are kept.
+PA_ELIGIBLE:      str | list | None = None   # e.g. "/path/to/pa_eligible.shp"
 # Optional: the donor keeps only the land INSIDE this layer.
 ELIGIBLE_SHAPEFILE: str | None = None        # e.g. "/path/to/eligible_donor_land.shp"
 
@@ -144,7 +146,8 @@ def main(run_step_05: bool = True,
          donor_exclusions: str | list | None = DONOR_EXCLUSIONS,
          pa_exclusions: str | list | None = PA_EXCLUSIONS,
          eligible_shapefile: str | None = ELIGIBLE_SHAPEFILE,
-         outputs_dirname: str | None = None) -> dict:
+         outputs_dirname: str | None = None,
+         pa_eligible: str | list | None = PA_ELIGIBLE) -> dict:
     """
     Runs the complete STARR pipeline with the chosen donor extent.
 
@@ -160,6 +163,8 @@ def main(run_step_05: bool = True,
         Root directory where the TIFs are located. Default = BASE_DIR.
     donor_exclusions, pa_exclusions : str | list | None
         Polygon shapefiles of the land to remove from the donor pool / the Activity Area.
+    pa_eligible : str | list | None
+        Eligible land of the Activity Area: only the pixels inside it are kept.
     eligible_shapefile : str | None
         Optional: the donor keeps only the land inside this layer.
 
@@ -192,6 +197,7 @@ def main(run_step_05: bool = True,
         donor_exclusions=donor_exclusions,
         pa_exclusions=pa_exclusions,
         eligible_shapefile=eligible_shapefile,
+        pa_eligible=pa_eligible,
     ))
     timer.add_rows("01_extract", project_rows=int(len(proj_df)), donor_rows=int(len(donor_df)))
     run_root = Path(out01).parent

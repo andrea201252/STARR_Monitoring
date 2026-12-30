@@ -70,7 +70,7 @@ def run(data, tmp_path, **kw):
 def test_activity_area_is_never_a_donor(data, tmp_path):
     proj, donor, meta, rep, _ = run(data, tmp_path)
     assert len(proj) == 400 and len(donor) == 100 * 100 - 400
-    assert "No donor exclusion layer" in rep["exclusions"]["warnings"][0]
+    assert any("No donor exclusion layer" in w for w in rep["exclusions"]["warnings"])
 
 
 def test_layers_are_dissolved_and_applied_on_every_tile(data, tmp_path):
@@ -83,14 +83,21 @@ def test_layers_are_dissolved_and_applied_on_every_tile(data, tmp_path):
     assert len(proj) == 400 - 25 and meta["activity_area_net_ha"] == pytest.approx(375 * 0.09)
     d = gpd.read_file(out / "donor_exclusions_dissolved.shp")
     assert len(d) == 1 and d.geometry.area.sum() / 900 == pytest.approx(removed.sum(), rel=1e-3)
-    assert rep["exclusions"]["warnings"] == []
+    assert [w for w in rep["exclusions"]["warnings"] if "eligible land" not in w] == []
 
 
 def test_layer_of_land_to_keep_is_flagged(data, tmp_path):
     *_, rep, _ = run(data, tmp_path, donor_exclusions=str(data / "land_to_keep.shp"))
-    assert "land to KEEP" in rep["exclusions"]["warnings"][0]
+    assert any("land to KEEP" in w for w in rep["exclusions"]["warnings"])
     _, donor, *_ = run(data, tmp_path, eligible_shapefile=data / "land_to_keep.shp")
     assert len(donor) == 100 * 90 - 400
+
+
+def test_activity_area_keeps_only_the_eligible_land(data, tmp_path):
+    proj, donor, meta, rep, out = run(data, tmp_path, pa_eligible=data / "woods.shp", donor_exclusions=data / "parks.shp")
+    assert len(proj) == 25 and meta["activity_area_net_ha"] == pytest.approx(25 * 0.09) and meta["pa_eligible_applied"]
+    assert (out / "pa_eligible_dissolved.shp").exists() and rep["exclusions"]["warnings"] == []
+    assert len(donor) == 100 * 100 - 400 - 1025           # the land left out of the Activity Area is still no donor
 
 
 def test_missing_file_stops_the_run(data, tmp_path):

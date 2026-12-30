@@ -301,7 +301,11 @@ A pixel is removed when its centre is inside the polygon. Activity Area pixels a
 
 Layers of land to **keep** do not go here. Step 01 warns when a layer removes more than 60 % of the pixels.
 
-## 4.4 `ELIGIBLE_SHAPEFILE`
+## 4.4 `PA_ELIGIBLE`
+
+Eligible areas of the Activity Area, required in the notebook and in the ArcGIS tool: only the pixels inside this layer are kept, then `PA_EXCLUSIONS` are removed. Saved as `pa_eligible_dissolved.shp`.
+
+## 4.5 `ELIGIBLE_SHAPEFILE`
 
 Optional, it works the other way round: the donor keeps only the pixels inside it (land eligible as donor). `None` = off.
 
@@ -444,6 +448,7 @@ BLOCK_HEIGHT = 2048
 
 DONOR_EXCLUSIONS = None
 PA_EXCLUSIONS = None
+PA_ELIGIBLE = None
 ELIGIBLE_SHAPEFILE = None
 
 PA_EDGE_EXCLUSION_ENABLED = True

@@ -384,7 +384,8 @@ def run_comparison(extents: list | None = None,
                    donor_exclusions: str | list | None = None,
                    pa_exclusions: str | list | None = None,
                    eligible_shapefile: str | None = None,
-                   outputs_dirname: str | None = None) -> dict:
+                   outputs_dirname: str | None = None,
+                   pa_eligible: str | list | None = None) -> dict:
     """
     Runs the Steps 01-04 pipeline for each extent and aggregates the results.
 
@@ -404,6 +405,8 @@ def run_comparison(extents: list | None = None,
         None / "" = wildcard (finds all the TIFs in the folder).
     donor_exclusions, pa_exclusions : str | list | None
         Polygon shapefiles of the land to remove from the donor pool / the Activity Area.
+    pa_eligible : str | list | None
+        Eligible land of the Activity Area: only the pixels inside it are kept.
     eligible_shapefile : str | None
         Optional: the donor keeps only the land inside this layer.
 
@@ -456,6 +459,7 @@ def run_comparison(extents: list | None = None,
                 donor_exclusions   = donor_exclusions,
                 pa_exclusions      = pa_exclusions,
                 eligible_shapefile = eligible_shapefile,
+                pa_eligible        = pa_eligible,
                 outputs_dirname    = outputs_dirname,
             )
             m = extract_metrics(result)
